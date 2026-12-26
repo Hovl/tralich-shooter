@@ -7,7 +7,9 @@ const CONFIG = {
   corridorHalfWidth: 12.2,
   zMin: -24,
   zMax: 19,
+  truckX: -4.6,
   truckZ: -3.5,
+  cargoBox: { minX: -7.0, maxX: -1.5, minY: 0.15, maxY: 4.8, minZ: -7.8, maxZ: 6.0 },
   escortCooldown: 14,
   weapons: {
     1: { id: 1, mag: 30, fireRate: 0.135, reload: 1.25, dmg: 34, spread: 0.012, splash: 0 },
@@ -172,11 +174,13 @@ class TralychShooterGame {
     this.roomCode = null;
     this.roomRoster = [];
     this.scoreSubmitted = false;
+    this.lastEndOutcome = null;
+    this.victoryTimer = 0;
 
     // Gameplay state
     this.player = {
-      x: 2.2, y: 1.95, z: 13.8,
-      yaw: 0.05, pitch: -0.04,
+      x: -0.4, y: 1.95, z: 15.6,
+      yaw: 0.14, pitch: -0.04,
       hp: 100, maxHp: 100,
       armor: 50, maxArmor: 100,
       speed: 8.6,
@@ -259,12 +263,22 @@ class TralychShooterGame {
     // Expose live state handle for verification & diagnostics
     window.__TRALYCH_GAME__ = {
       getState: () => this._getDebugState(),
+      getDetailedState: () => this._getDetailedDebugState(),
       startSolo: () => this.startGame('solo'),
       fireWeapon: () => this._fireWeapon(),
       switchWeapon: (id) => this.setWeapon(id),
       triggerEscort: () => this.triggerEscortStrike(),
       setLanguage: (l) => { setLang(l); this.lang = l; this._applyLanguage(); },
       spawnTestEnemy: (type, x, z) => this._spawnEnemy(type || 'buggy', x ?? 0, z ?? -14),
+      setWaveForTest: (n) => { this._clearEntities(); this._startWave(Math.max(1, Math.min(CONFIG.maxWaves, Number(n) || 1))); },
+      setupFinalWaveClearForTest: () => {
+        this._clearEntities();
+        this.wave = CONFIG.maxWaves;
+        this.waveState = 'active';
+        this.enemySpawnQueue = [];
+        this.spawnTimer = 0;
+        this._spawnEnemy('buggy', this.player.x, this.player.z - 6.5);
+      },
       sampleWebGLPixels: () => {
         if (!this.renderer || !this.scene || !this.camera) return null;
         this.renderer.render(this.scene, this.camera);
@@ -726,7 +740,7 @@ class TralychShooterGame {
     this.truckGroup.add(this.cargoRing);
 
     // Position rig cleanly in the left-center heavy-haul lane at a slight three-quarter hero angle so BOTH the red cab AND yellow excavator read unmistakably AND the right-center highway is wide open for clear enemy visibility!
-    this.truckGroup.position.set(-4.6, 0, CONFIG.truckZ);
+    this.truckGroup.position.set(CONFIG.truckX, 0, CONFIG.truckZ);
     this.truckGroup.rotation.y = 0.16;
     this.rigLight.position.set(-1.8, 6.2, 5.2);
     this.scene.add(this.truckGroup);
@@ -1129,8 +1143,13 @@ class TralychShooterGame {
     setTxt('lbl-stat-cargo', t('statCargo'));
     setTxt('btn-submit-score', t('submitScore'));
     setTxt('btn-go-retry', t('retryBtn'));
+    setTxt('btn-go-lb', t('goLbBtn'));
     setTxt('btn-go-menu', t('toMenuBtn'));
 
+    const cInp = document.getElementById('input-callsign');
+    if (cInp) cInp.placeholder = t('callsignPlaceholder');
+    const goInp = document.getElementById('go-callsign');
+    if (goInp) goInp.placeholder = t('callsignPlaceholder');
     const rInp = document.getElementById('input-room-code');
     if (rInp) rInp.placeholder = t('roomCodePlaceholder');
 
@@ -1146,10 +1165,22 @@ class TralychShooterGame {
     setTxt('pause-btn-lang', nextLbl);
     setTxt('go-btn-lang', nextLbl);
 
+    // Retranslate dynamic secondary UI (S2): mute buttons, online HUD badge, HUD overdrive/sector, Game Over header/reason/rank, open leaderboard
+    this._updateMuteButtons();
     this._updateBackendChip();
     this._updateEscortHud();
     this._updateWeaponHud();
+    this._updateOnlineHudBadge();
     this._updateRoomStatusText();
+    this._updateHud();
+    if (this.overdriveTimer > 0) {
+      setTxt('hud-overdrive-pill', `${t('hudOverdriveActive')} · ${Math.ceil(this.overdriveTimer)}s`);
+    }
+    this._renderGameOverLabels();
+    const lbModal = document.getElementById('modal-leaderboard');
+    if (lbModal && !lbModal.classList.contains('hidden')) {
+      this.refreshLeaderboardModal();
+    }
   }
 
   _updateMuteButtons() {
@@ -1401,15 +1432,17 @@ class TralychShooterGame {
     this.sound.unlock();
     this.runMode = mode === 'online' && this.net.roomCode ? 'online' : 'solo';
     this.scoreSubmitted = false;
+    this.lastEndOutcome = null;
+    this.victoryTimer = 0;
 
     // Clean existing entities
     this._clearEntities();
 
-    this.player.x = 2.2;
+    this.player.x = -0.4;
     this.player.y = 1.95;
-    this.player.z = 13.8;
-    this.player.yaw = 0.05;
-    this.player.pitch = -0.05;
+    this.player.z = 15.6;
+    this.player.yaw = 0.14;
+    this.player.pitch = -0.04;
     this.player.hp = 100;
     this.player.armor = 50;
 
@@ -1503,6 +1536,7 @@ class TralychShooterGame {
       this.scene.remove(this.escortActiveVehicle.mesh);
       this.escortActiveVehicle = null;
     }
+    this.victoryTimer = 0;
     for (const pop of this.popups) pop.el.remove();
     this.popups = [];
     document.getElementById('kill-feed')?.replaceChildren();
@@ -1519,9 +1553,9 @@ class TralychShooterGame {
     this.wave = n;
     this.waveState = 'active';
     this.enemySpawnQueue = [];
-    const buggyCount = Math.min(3 + n * 2, 14);
-    const droneCount = Math.min(1 + Math.floor(n * 1.5), 10);
-    const heavyCount = n >= 2 ? Math.min(Math.floor(n / 1.5) + (n % 3 === 0 ? 1 : 0), 5) : 0;
+    const buggyCount = Math.min(3 + n * 2, 9);
+    const droneCount = Math.min(1 + Math.floor(n * 1.2), 6);
+    const heavyCount = n >= 2 ? Math.min(Math.floor(n / 2) + (n % 4 === 0 ? 1 : 0), 3) : 0;
 
     for (let i = 0; i < buggyCount; i++) this.enemySpawnQueue.push('buggy');
     for (let i = 0; i < droneCount; i++) this.enemySpawnQueue.push('drone');
@@ -1560,8 +1594,9 @@ class TralychShooterGame {
     let radius = 1.35;
     let hp = 85;
     let speed = 5.2;
-    let cargoDps = 7;
-    let fireRate = 1.9;
+    let cargoDps = 5.5;
+    let playerDmg = 9;
+    let fireRate = 2.35;
     let scoreVal = 120;
 
     if (type === 'buggy') {
@@ -1579,9 +1614,10 @@ class TralychShooterGame {
       // Turret gun
       grp.add(this._box(0.4, 0.35, 1.3, this.M.steel, 0, 1.92, 0.5));
       hp = 75 + this.wave * 14;
-      speed = 5.6 + this.wave * 0.35;
-      cargoDps = 6 + this.wave * 1.2;
-      fireRate = 2.3;
+      speed = 5.2 + this.wave * 0.35;
+      cargoDps = 3.3 + this.wave * 0.85;
+      playerDmg = 7.0 + this.wave * 1.2;
+      fireRate = 2.6;
       scoreVal = 120;
       radius = 1.45;
     } else if (type === 'drone') {
@@ -1600,9 +1636,10 @@ class TralychShooterGame {
       }
       grp.userData.rotors = rotors;
       hp = 58 + this.wave * 12;
-      speed = 4.6 + this.wave * 0.25;
-      cargoDps = 5 + this.wave * 1.1;
-      fireRate = 1.75;
+      speed = 4.2 + this.wave * 0.25;
+      cargoDps = 2.8 + this.wave * 0.8;
+      playerDmg = 6.5 + this.wave * 1.1;
+      fireRate = 2.2;
       scoreVal = 160;
       radius = 1.25;
     } else {
@@ -1617,9 +1654,10 @@ class TralychShooterGame {
       const beacon = this._box(0.5, 0.42, 0.5, this.M.enemyOrange, 0, 4.05, 0, false);
       grp.add(legL, legR, torso, core, cannonL, cannonR, beacon);
       hp = 260 + this.wave * 45;
-      speed = 2.9 + this.wave * 0.14;
-      cargoDps = 13 + this.wave * 2.1;
-      fireRate = 2.8;
+      speed = 2.9 + this.wave * 0.16;
+      cargoDps = 7.5 + this.wave * 1.4;
+      playerDmg = 10.5 + this.wave * 1.15;
+      fireRate = 2.85;
       scoreVal = 350;
       radius = 2.05;
     }
@@ -1638,12 +1676,24 @@ class TralychShooterGame {
     alertTop.position.set(0, type === 'heavy' ? 4.75 : (type === 'drone' ? 1.45 : 2.55), 0);
     grp.add(alertTop);
 
-    const x = forcedX !== null ? forcedX : (Math.random() < 0.72 ? rand(-1.0, 10.2) : rand(-10.2, -6.5));
-    const z = forcedZ !== null ? forcedZ : rand(-48, -36);
-    const baseY = type === 'drone' ? rand(3.0, 5.2) : 0;
+    const x = forcedX !== null ? forcedX : (Math.random() < 0.50 ? rand(-7.5, -1.5) : rand(-1.0, 9.5));
+    const z = forcedZ !== null ? forcedZ : rand(-46, -34);
+    const baseY = type === 'drone' ? rand(3.1, 4.8) : 0;
     grp.position.set(x, baseY, z);
     grp.castShadow = true;
     this.scene.add(grp);
+
+    // Assign clear attack role (cargo vs player): forced spawns near player attack player, near truck attack cargo
+    let attackTarget;
+    if (forcedX !== null && forcedZ !== null) {
+      const dPlayer = Math.hypot(x - this.player.x, z - this.player.z);
+      const dCargo = Math.hypot(x - CONFIG.truckX, z - (CONFIG.truckZ + 2.0));
+      if (dPlayer < 8.5 && dPlayer <= dCargo) attackTarget = 'player';
+      else if (dCargo < 9.5) attackTarget = 'cargo';
+      else attackTarget = Math.random() < 0.50 ? 'cargo' : 'player';
+    } else {
+      attackTarget = Math.random() < 0.50 ? 'cargo' : 'player';
+    }
 
     this.enemies.push({
       type,
@@ -1653,12 +1703,17 @@ class TralychShooterGame {
       radius,
       speed,
       cargoDps,
+      playerDmg,
+      fireRate,
       scoreVal,
       x, y: baseY, z,
       baseY,
       phase: rand(0, Math.PI * 2),
-      fireCooldown: rand(1.0, 2.2),
-      attackTarget: Math.random() < 0.62 ? 'cargo' : 'player',
+      fireCooldown: rand(1.6, 2.8),
+      ramCooldown: 0.6,
+      laneOffset: rand(-1.5, 1.5),
+      zOffset: rand(-1.8, 1.8),
+      attackTarget,
       hitFlash: 0,
       dead: false
     });
@@ -1928,7 +1983,7 @@ class TralychShooterGame {
     this.cargo.hp = Math.max(0, this.cargo.hp - dmg);
     this.cargo.hitFlash = 0.45;
     this.sound.playCargoHit();
-    this._spawnSparks(new THREE.Vector3(rand(-1.2, 1.2), rand(1.6, 3.2), CONFIG.truckZ + rand(1, 6)), 0xff784a, 8);
+    this._spawnSparks(new THREE.Vector3(CONFIG.truckX + rand(-1.1, 1.1), rand(1.6, 3.6), CONFIG.truckZ + rand(1, 6)), 0xff784a, 8);
     if (this.cargo.hp <= 35 && Math.random() < 0.35) {
       this.showBanner(t('killCargoAlert'), true, 1.3);
     }
@@ -1937,10 +1992,21 @@ class TralychShooterGame {
     }
   }
 
+  _renderGameOverLabels() {
+    if (!this.lastEndOutcome) return;
+    const { victory, reason, rankKey } = this.lastEndOutcome;
+    const setTxt = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+    setTxt('lbl-go-title', t(victory ? 'gameOverWin' : 'gameOverLose'));
+    setTxt('lbl-go-reason', t(reason === 'cargo' ? 'gameOverCargoLost' : (reason === 'player' ? 'gameOverPlayerLost' : 'gameOverWin')));
+    setTxt('lbl-go-rank', t(rankKey));
+    setTxt('btn-go-lb', t('goLbBtn'));
+  }
+
   _endGame(victory, reason) {
     this.state = 'gameover';
     this.mouseDown = false;
     this.touchFire = false;
+    this.victoryTimer = 0;
     if (document.pointerLockElement) document.exitPointerLock();
     document.getElementById('crosshair')?.classList.add('hidden');
     document.getElementById('touch-controls')?.classList.remove('active');
@@ -1950,13 +2016,13 @@ class TralychShooterGame {
     const cargoPct = Math.round((this.cargo.hp / this.cargo.maxHp) * 100);
     let rankKey = 'rankC';
     if (this.score >= 4500 || (victory && cargoPct >= 75)) rankKey = 'rankS';
-    else if (this.score >= 2200 || cargoPct >= 60) rankKey = 'rankA';
+    else if (this.score >= 2200 || (victory && cargoPct >= 60)) rankKey = 'rankA';
     else if (this.score >= 900) rankKey = 'rankB';
 
+    this.lastEndOutcome = { victory: Boolean(victory), reason, rankKey, cargoPct };
+
     const setTxt = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
-    setTxt('lbl-go-title', t(victory ? 'gameOverWin' : 'gameOverLose'));
-    setTxt('lbl-go-reason', t(reason === 'cargo' ? 'gameOverCargoLost' : (reason === 'player' ? 'gameOverPlayerLost' : 'gameOverWin')));
-    setTxt('lbl-go-rank', t(rankKey));
+    this._renderGameOverLabels();
     setTxt('go-score', this.score.toLocaleString());
     setTxt('go-wave', String(this.wave));
     setTxt('go-kills', String(this.kills));
@@ -2210,7 +2276,13 @@ class TralychShooterGame {
     }
 
     // 5. Wave spawning & progression
-    if (this.waveState === 'active') {
+    if (this.victoryTimer > 0) {
+      this.victoryTimer -= dt;
+      if (this.victoryTimer <= 0) {
+        this._endGame(true, 'win');
+        return;
+      }
+    } else if (this.waveState === 'active') {
       if (this.enemySpawnQueue.length > 0) {
         this.spawnTimer -= dt;
         if (this.spawnTimer <= 0) {
@@ -2221,14 +2293,14 @@ class TralychShooterGame {
       } else if (this.enemies.length === 0) {
         // Wave cleared!
         this.score += 400;
-        this.cargo.hp = Math.min(this.cargo.maxHp, this.cargo.hp + 12);
+        this.cargo.hp = Math.min(this.cargo.maxHp, this.cargo.hp + 16);
         this.sound.playWaveClear();
         this.showBanner(t('waveClear'), true, 2.4);
         this.waveState = 'intermission';
         this.waveIntermissionTimer = 3.2;
         if (this.wave >= CONFIG.maxWaves) {
           this.score += Math.round(this.cargo.hp * 25);
-          setTimeout(() => { if (this.state === 'playing') this._endGame(true, 'win'); }, 1400);
+          this.victoryTimer = 1.4;
         }
       }
     } else if (this.waveState === 'intermission') {
@@ -2276,56 +2348,106 @@ class TralychShooterGame {
         continue;
       }
       if (e.hitFlash > 0) e.hitFlash -= dt;
+      if (e.ramCooldown > 0) e.ramCooldown = Math.max(0, e.ramCooldown - dt);
       e.phase += dt * 3;
 
-      // Move closer to the convoy truck / player
-      const distToTruckZ = (CONFIG.truckZ + 3.5) - e.z;
-      const desiredZ = e.attackTarget === 'cargo' ? (CONFIG.truckZ - 8.5) : (this.player.z - 8.5);
-      if (e.z < desiredZ) {
+      const targetX = e.attackTarget === 'cargo' ? CONFIG.truckX : this.player.x;
+      const desiredZ = e.attackTarget === 'cargo'
+        ? (CONFIG.truckZ - (e.type === 'buggy' ? 3.4 : 6.8) + (e.zOffset || 0) * 0.45)
+        : clamp(this.player.z - (e.type === 'buggy' ? 3.2 : 6.5) + (e.zOffset || 0) * 0.45, CONFIG.zMin + 1.5, CONFIG.zMax - 2.2);
+
+      // Advance along highway corridor into engagement range (and close in if player moved behind enemy)
+      if (e.z < desiredZ - 0.5) {
         e.z = Math.min(desiredZ, e.z + e.speed * dt);
+      } else if (e.z > desiredZ + 3.0) {
+        e.z = Math.max(desiredZ, e.z - e.speed * 0.55 * dt);
       }
-      // Lateral strafe/weaving
+
+      // Lateral steering & strafing toward actual target (truck at x=-4.6 or player)
       if (e.type === 'drone') {
-        e.x = clamp(e.x + Math.sin(e.phase * 0.9) * 3.2 * dt, -11, 11);
-        e.y = e.baseY + Math.sin(tSec * 4.2 + e.phase) * 0.55;
+        const strafeCenter = clamp(targetX, -9.5, 9.5);
+        e.x = clamp(lerp(e.x, strafeCenter + Math.sin(e.phase * 0.85) * 3.0, Math.min(1, dt * 1.6)), -10.8, 10.8);
+        e.y = e.baseY + Math.sin(tSec * 4.2 + e.phase) * 0.45;
         if (e.mesh.userData.rotors) {
           for (const r of e.mesh.userData.rotors) r.rotation.y += dt * 22;
         }
-      } else if (e.type === 'buggy') {
-        // Steer gently toward target lane
-        const targetX = e.attackTarget === 'cargo' ? clamp(e.x * 0.92, -8.5, 8.5) : clamp(this.player.x, -9.5, 9.5);
-        e.x = lerp(e.x, targetX, dt * 1.1);
+      } else {
+        let steerX;
+        if (e.attackTarget === 'cargo') {
+          steerX = clamp(CONFIG.truckX + (e.laneOffset || 0) * 0.72, -8.8, -1.6);
+        } else {
+          // Flank around the 120t truck if the player is behind the rig
+          const blockedByTruck = (e.x > CONFIG.cargoBox.minX && e.x < CONFIG.cargoBox.maxX) ||
+            (Math.abs(this.player.x - CONFIG.truckX) < 3.4 && e.z < CONFIG.cargoBox.maxZ && this.player.z > CONFIG.cargoBox.minZ);
+          if (blockedByTruck && this.player.x < -1.2 && e.z < CONFIG.cargoBox.maxZ + 1.0) {
+            const flankX = this.player.x >= CONFIG.truckX ? (CONFIG.truckX + 3.8) : (CONFIG.truckX - 3.6);
+            steerX = clamp(flankX, -10.2, 10.2);
+          } else {
+            steerX = clamp(this.player.x + (e.laneOffset || 0) * 0.68, -10.2, 10.2);
+          }
+        }
+        e.x = lerp(e.x, steerX, Math.min(1, dt * (e.type === 'buggy' ? 1.7 : 1.2)));
       }
-      e.mesh.position.set(e.x, e.y, e.z);
-      // Face player/truck
-      const lookX = this.player.x - e.x;
-      const lookZ = this.player.z - e.z;
-      e.mesh.rotation.y = Math.atan2(lookX, lookZ);
 
-      // Fire projectiles or strike
+      e.mesh.position.set(e.x, e.y, e.z);
+      const faceX = targetX - e.x;
+      const faceZ = (e.attackTarget === 'cargo' ? (CONFIG.truckZ + 2.0) : this.player.z) - e.z;
+      e.mesh.rotation.y = Math.atan2(faceX, faceZ);
+
+      // Continuous enemy fire (with NaN safety guard and gentle wave escalation)
+      if (!Number.isFinite(e.fireCooldown)) {
+        e.fireCooldown = rand(0.5, 1.1);
+      }
       e.fireCooldown -= dt;
       if (e.fireCooldown <= 0) {
-        e.fireCooldown = e.fireRate * rand(0.85, 1.2);
+        const baseRate = Number.isFinite(e.fireRate) ? e.fireRate : 2.0;
+        const waveFactor = Math.max(0.62, 1 - (this.wave - 1) * 0.055);
+        e.fireCooldown = Math.max(0.65, baseRate * waveFactor * rand(0.85, 1.18));
         this._enemyFire(e);
       }
 
-      // Close-range ram / cargo contact damage
-      if (e.type === 'buggy' && Math.abs(e.x) < 2.8 && Math.abs(e.z - (CONFIG.truckZ + 3.5)) < 3.6) {
-        this._damageCargo(e.cargoDps * 0.9);
-        e.hp -= 45;
+      // Close-range ram / cargo contact damage (aligned to truck's actual x = -4.6)
+      const dxTruck = Math.abs(e.x - CONFIG.truckX);
+      const inTruckZ = e.z > CONFIG.truckZ - 4.5 && e.z < CONFIG.truckZ + 9.2;
+      if (e.type === 'buggy' && dxTruck < 2.5 && inTruckZ) {
+        this._damageCargo(e.cargoDps * 1.15);
+        e.hp -= 40;
         if (e.hp <= 0) { e.dead = true; this._destroyEnemy(e, false, false); }
+        continue;
+      }
+
+      // Close-range buggy ram against player
+      if (e.type === 'buggy' && e.ramCooldown <= 0 && Math.hypot(e.x - this.player.x, e.z - this.player.z) < 2.15) {
+        e.ramCooldown = 1.15;
+        this._damagePlayer((e.playerDmg || 14) + 4);
       }
     }
   }
 
   _enemyFire(e) {
-    const origin = new THREE.Vector3(e.x, e.y + (e.type === 'heavy' ? 2.8 : e.type === 'drone' ? 0 : 1.3), e.z + 1.2);
-    const targetIsCargo = Math.random() < 0.6;
-    const target = targetIsCargo
-      ? new THREE.Vector3(rand(-1.4, 1.4), rand(1.4, 3.0), CONFIG.truckZ + rand(0, 6.5))
-      : new THREE.Vector3(this.player.x + rand(-0.8, 0.8), this.player.y - 0.3, this.player.z);
-    const dir = target.sub(origin).normalize();
-    const speed = e.type === 'heavy' ? 22 : 26;
+    const origin = new THREE.Vector3(e.x, e.y + (e.type === 'heavy' ? 2.8 : e.type === 'drone' ? 0 : 1.35), e.z);
+    const targetIsCargo = e.attackTarget === 'cargo' ? (this.cargo.hp > 0) : (this.cargo.hp <= 0);
+    let target;
+    if (targetIsCargo) {
+      // Aim directly into the 120t Тралыч truck/lowboy/excavator hull at x = -4.6
+      target = new THREE.Vector3(
+        CONFIG.truckX + rand(-1.0, 1.0),
+        rand(1.3, 3.6),
+        CONFIG.truckZ + rand(-1.5, 7.0)
+      );
+    } else {
+      // Aim accurately at player with slight fair spread
+      const spread = e.type === 'heavy' ? 0.52 : 0.36;
+      target = new THREE.Vector3(
+        this.player.x + rand(-spread, spread),
+        (this.player.y - 0.25) + rand(-0.22, 0.22),
+        this.player.z + rand(-0.32, 0.32)
+      );
+    }
+    const dir = target.clone().sub(origin);
+    if (dir.lengthSq() < 1e-4) dir.set(0, 0, 1);
+    dir.normalize();
+    const speed = e.type === 'heavy' ? 23 : (e.type === 'drone' ? 27 : 26);
     const color = e.type === 'heavy' ? 0xf15a0a : 0xff2a2a;
     const mesh = new THREE.Mesh(new THREE.SphereGeometry(e.type === 'heavy' ? 0.45 : 0.28, 8, 8), this.M.enemyCore);
     mesh.position.copy(origin);
@@ -2334,34 +2456,75 @@ class TralychShooterGame {
       mesh,
       pos: origin.clone(),
       vel: dir.multiplyScalar(speed),
-      dmg: e.type === 'heavy' ? 18 : (e.type === 'drone' ? 11 : 13),
-      cargoDmg: e.cargoDps,
+      dmg: e.playerDmg || (e.type === 'heavy' ? 18 : (e.type === 'drone' ? 11 : 13)),
+      cargoDmg: e.cargoDps || 8,
       targetIsCargo,
-      life: 4.0
+      life: 4.5
     });
+  }
+
+  _segmentHitsSphere(a, b, cx, cy, cz, r) {
+    const abx = b.x - a.x, aby = b.y - a.y, abz = b.z - a.z;
+    const abLenSq = abx * abx + aby * aby + abz * abz;
+    let t = 0;
+    if (abLenSq > 1e-8) {
+      t = clamp(((cx - a.x) * abx + (cy - a.y) * aby + (cz - a.z) * abz) / abLenSq, 0, 1);
+    }
+    const px = a.x + abx * t, py = a.y + aby * t, pz = a.z + abz * t;
+    const dx = px - cx, dy = py - cy, dz = pz - cz;
+    return (dx * dx + dy * dy + dz * dz) <= r * r ? t : null;
+  }
+
+  _segmentHitsCargoBox(a, b) {
+    const box = CONFIG.cargoBox;
+    for (let s = 0; s <= 4; s++) {
+      const t = s / 4;
+      const x = a.x + (b.x - a.x) * t;
+      const y = a.y + (b.y - a.y) * t;
+      const z = a.z + (b.z - a.z) * t;
+      if (x >= box.minX && x <= box.maxX && y >= box.minY && y <= box.maxY && z >= box.minZ && z <= box.maxZ) {
+        return t;
+      }
+    }
+    return null;
   }
 
   _updateProjectiles(dt) {
     for (let i = this.projectiles.length - 1; i >= 0; i--) {
       const p = this.projectiles[i];
+      const prevPos = p.pos.clone();
       p.life -= dt;
       p.pos.addScaledVector(p.vel, dt);
       p.mesh.position.copy(p.pos);
       let remove = p.life <= 0;
 
-      if (!remove) {
-        // Check player hit
-        const dPlayer = p.pos.distanceTo(new THREE.Vector3(this.player.x, this.player.y - 0.3, this.player.z));
-        if (dPlayer < 1.15) {
-          this._damagePlayer(p.dmg);
-          this._spawnSparks(p.pos, 0xff3b30, 6);
-          remove = true;
-        }
-        // Check 120t Тралыч truck/cargo hitbox (positioned at x = -4.6)
-        else if (p.pos.x > -6.8 && p.pos.x < -1.8 && p.pos.z > CONFIG.truckZ - 4.2 && p.pos.z < CONFIG.truckZ + 8.6 && p.pos.y < 4.6) {
-          this._damageCargo(p.cargoDmg);
-          this._spawnSparks(p.pos, 0xf15a0a, 7);
-          remove = true;
+      if (!remove && this.state === 'playing') {
+        const tPlayer = this._segmentHitsSphere(prevPos, p.pos, this.player.x, this.player.y - 0.25, this.player.z, 1.25);
+        const tCargo = this._segmentHitsCargoBox(prevPos, p.pos);
+
+        if (p.targetIsCargo) {
+          // Cargo-aimed projectile prioritizes hitting the 120t rig/cargo
+          if (tCargo !== null) {
+            this._damageCargo(p.cargoDmg);
+            this._spawnSparks(p.pos, 0xf15a0a, 7);
+            remove = true;
+          } else if (tPlayer !== null) {
+            this._damagePlayer(p.dmg);
+            this._spawnSparks(p.pos, 0xff3b30, 6);
+            remove = true;
+          }
+        } else {
+          // Player-aimed projectile prioritizes hitting the player
+          if (tPlayer !== null) {
+            this._damagePlayer(p.dmg);
+            this._spawnSparks(p.pos, 0xff3b30, 6);
+            remove = true;
+          } else if (tCargo !== null) {
+            // Shot intercepted by the 120t truck hull
+            this._damageCargo(p.cargoDmg * 0.5);
+            this._spawnSparks(p.pos, 0xf15a0a, 6);
+            remove = true;
+          }
         }
       }
 
@@ -2608,6 +2771,27 @@ class TralychShooterGame {
       playerPos: { x: Number(this.player.x.toFixed(2)), y: Number(this.player.y.toFixed(2)), z: Number(this.player.z.toFixed(2)) },
       drawCalls: this.renderer ? this.renderer.info.render.calls : 0,
       triangles: this.renderer ? this.renderer.info.render.triangles : 0
+    };
+  }
+
+  _getDetailedDebugState() {
+    const base = this._getDebugState();
+    return {
+      ...base,
+      waveState: this.waveState,
+      totalRunSeconds: Number(this.totalRunSeconds.toFixed(2)),
+      projectilesCount: this.projectiles.length,
+      endOutcome: this.lastEndOutcome,
+      fireCooldownsFinite: this.enemies.every((e) => Number.isFinite(e.fireCooldown)),
+      enemiesSample: this.enemies.slice(0, 8).map((e) => ({
+        type: e.type,
+        x: Number(e.x.toFixed(2)),
+        y: Number(e.y.toFixed(2)),
+        z: Number(e.z.toFixed(2)),
+        attackTarget: e.attackTarget,
+        fireCooldown: Number.isFinite(e.fireCooldown) ? Number(e.fireCooldown.toFixed(2)) : null,
+        fireRate: e.fireRate
+      }))
     };
   }
 }

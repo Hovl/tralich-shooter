@@ -364,10 +364,29 @@ function sanitizeStr(v, maxLen = 24) {
   return String(v ?? '').replace(/[\u0000-\u001f<>]/g, '').trim().slice(0, maxLen);
 }
 
-// ---------- HTTP Server ----------
-const server = http.createServer(async (req, res) => {
-  const urlObj = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+function parseRequestUrl(req) {
+  let urlObj;
+  try {
+    const host = (typeof req.headers.host === 'string' && req.headers.host.trim()) ? req.headers.host.trim() : 'localhost';
+    urlObj = new URL(req.url || '/', `http://${host}`);
+  } catch (_) {
+    urlObj = new URL(req.url || '/', 'http://localhost');
+  }
   const pathname = decodeURIComponent(urlObj.pathname);
+  if (pathname.includes('\0')) {
+    throw new URIError('Malformed URI');
+  }
+  return { urlObj, pathname };
+}
+
+// ---------- HTTP Server ----------
+async function handleHttpRequest(req, res) {
+  let pathname;
+  try {
+    ({ pathname } = parseRequestUrl(req));
+  } catch (_) {
+    return sendJson(res, 400, { ok: false, error: 'Malformed URI' });
+  }
 
   if (req.method === 'OPTIONS') {
     res.writeHead(204, {
@@ -528,7 +547,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   // Block direct serving of internal evidence/handoff files if present locally
-  if (/^\/(HANDOFF\.md|claims\.json|screenshots\/)/i.test(pathname)) {
+  if (/^\/(HANDOFF\.md|claims\.json|verify_report\.json|screenshots\/)/i.test(pathname)) {
     res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('Not Found');
     return;
@@ -575,14 +594,34 @@ const server = http.createServer(async (req, res) => {
     'Cache-Control': 'public, max-age=60'
   });
   res.end(data);
+}
+
+const server = http.createServer((req, res) => {
+  Promise.resolve()
+    .then(() => handleHttpRequest(req, res))
+    .catch(() => {
+      if (!res.headersSent) {
+        try {
+          sendJson(res, 500, { ok: false, error: 'Internal Server Error' });
+        } catch (_) {
+          try { res.destroy(); } catch (__) {}
+        }
+      } else if (!res.writableEnded) {
+        try { res.end(); } catch (_) {}
+      }
+    });
 });
 
 server.on('upgrade', (req, socket) => {
-  const urlObj = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
-  if (urlObj.pathname === '/ws') {
-    handleWsUpgrade(req, socket);
-  } else {
-    socket.destroy();
+  try {
+    const { pathname } = parseRequestUrl(req);
+    if (pathname === '/ws') {
+      handleWsUpgrade(req, socket);
+    } else {
+      socket.destroy();
+    }
+  } catch (_) {
+    try { socket.destroy(); } catch (__) {}
   }
 });
 

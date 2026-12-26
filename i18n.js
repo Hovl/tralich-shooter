@@ -134,6 +134,7 @@ export const DICT = {
     rankB: 'ОПЫТНЫЙ СТРОПАЛЬЩИК · НАДЁЖНЫЙ КОНВОЙ',
     rankC: 'ВОДИТЕЛЬ ПРИКРЫТИЯ · КУРС ДЕРЖИМ',
     retryBtn: 'ЕЩЁ РЕЙД',
+    goLbBtn: 'РЕЙТИНГ',
     toMenuBtn: 'В МЕНЮ',
     clickToLock: 'Кликните по экрану для захвата мыши (или водите мышью для прицела)',
     loadingWebgl: 'ИНИЦИАЛИЗАЦИЯ 3D WEBGL...'
@@ -273,6 +274,7 @@ export const DICT = {
     rankB: 'SENIOR RIGGER · RELIABLE CONVOY',
     rankC: 'ESCORT DRIVER · HOLDING COURSE',
     retryBtn: 'PLAY AGAIN',
+    goLbBtn: 'LEADERBOARD',
     toMenuBtn: 'MAIN MENU',
     clickToLock: 'Click canvas to lock cursor (or move mouse to aim directly)',
     loadingWebgl: 'INITIALIZING 3D WEBGL...'
