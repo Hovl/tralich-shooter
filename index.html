@@ -1,0 +1,357 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <title>ТРАЛЫЧ: НЕГАБАРИТ — 3D WebGL Online Convoy Shooter</title>
+  <meta name="description" content="ТРАЛЫЧ: НЕГАБАРИТ — 3D WebGL онлайн-шутер в стилистике ТРАЛЫЧ. Защитите 120-тонный трал со спецтехникой, вызывайте Машину прикрытия, играйте соло или в онлайн-комнате.">
+  <link rel="icon" type="image/svg+xml" href="./assets/logo-fallback.svg">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Oswald:wght@500;600;700&family=Roboto:wght@400;500;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <canvas id="game-canvas" aria-label="Тралыч 3D WebGL Game Canvas"></canvas>
+  <div class="screen-vignette" aria-hidden="true"></div>
+  <div id="damage-flash" aria-hidden="true"></div>
+
+  <div id="webgl-fallback">
+    <div class="fallback-box">
+      <h2 style="font-family:var(--head-font);color:var(--red-hi);margin-top:0;">WEBGL 3D</h2>
+      <p id="webgl-fallback-msg">Для запуска 3D-сцены требуется поддержка WebGL в браузере.</p>
+    </div>
+  </div>
+
+  <!-- ==================== TITLE / MAIN MENU ==================== -->
+  <section id="menu-screen">
+    <header class="menu-top">
+      <div class="brand-lockup">
+        <img id="brand-logo-img" class="brand-logo-img" src="./assets/logo-256.png" alt="ТРАЛЫЧ" onerror="this.style.display='none'; document.getElementById('brand-logo-svg').style.display='block';">
+        <img id="brand-logo-svg" class="brand-logo-svg" src="./assets/logo-fallback.svg" alt="ТРАЛЫЧ">
+        <div class="brand-text-wrap">
+          <div class="brand-title">&gt;&gt;&gt;ТРАЛ<span class="accent">ЫЧ</span>&lt;&lt;&lt;</div>
+          <div id="lbl-brand-sub" class="brand-sub">ПЕРЕВОЗКА СПЕЦТЕХНИКИ ТРАЛАМИ · ДО 120 ТОНН</div>
+        </div>
+      </div>
+
+      <div class="top-controls">
+        <span id="backend-status-chip" class="status-chip static">...</span>
+        <button id="btn-lang-ru" class="pill-btn active" type="button">RU</button>
+        <button id="btn-lang-en" class="pill-btn" type="button">EN</button>
+        <button id="btn-menu-mute" class="pill-btn" type="button">🔊</button>
+      </div>
+    </header>
+
+    <main class="menu-center">
+      <div class="hero-left">
+        <div class="hero-eyebrow">
+          <span class="dot"></span>
+          <span id="lbl-brand-banner">СИЛА, КОТОРАЯ ПЕРЕВОЗИТ · МАРШРУТ РФ</span>
+        </div>
+        <h1 class="hero-title">ТРАЛЫЧ: <span class="accent">НЕГАБАРИТ</span></h1>
+        <div id="lbl-game-subtitle" class="hero-subtitle">3D ОНЛАЙН-ШУТЕР · ЗАЩИТА ТЯЖЁЛОГО КОНВОЯ</div>
+        <p id="lbl-game-desc" class="hero-desc">
+          Сопроводите 120-тонный трал с гусеничным экскаватором от карьера до объекта по трассе РФ. Отражайте атаки рейдеров, дронов и тяжёлых шагоходов.
+        </p>
+
+        <div class="tralich-specs">
+          <div class="spec-tile">
+            <div class="val">120 Т</div>
+            <div id="spec-cap-lbl" class="lbl">ПРЕДЕЛ ГРУЗА</div>
+          </div>
+          <div class="spec-tile">
+            <div class="val">M-7 РФ</div>
+            <div id="spec-route-lbl" class="lbl">ТРАССА · КАРЬЕР</div>
+          </div>
+          <div class="spec-tile">
+            <div class="val">ЭДО</div>
+            <div id="spec-edi-lbl" class="lbl">ДОСТАВКА В ОБЪЕКТ</div>
+          </div>
+        </div>
+
+        <div class="callsign-row">
+          <label for="input-callsign" id="lbl-callsign">ПОЗЫВНОЙ</label>
+          <input id="input-callsign" class="text-input" type="text" maxlength="20" value="ТРАЛЫЧ-01" autocomplete="off">
+          <button id="btn-open-leaderboard" class="btn btn-sm" type="button">РЕЙТИНГ ТРАЛЫЧ</button>
+          <button id="btn-open-briefing" class="btn btn-sm" type="button">БРИФИНГ И УПРАВЛЕНИЕ</button>
+        </div>
+      </div>
+
+      <div class="mode-stack">
+        <!-- Solo Mode Card -->
+        <div class="mode-card">
+          <div class="hazard-bar"></div>
+          <div class="mode-card-inner">
+            <h2>
+              <span id="lbl-solo-title">ОДИНОЧНЫЙ РЕЙД</span>
+              <span style="color:var(--red-hi);font-size:13px;">01</span>
+            </h2>
+            <p id="lbl-solo-desc">Мгновенный старт. Защитите 120-тонный груз от нарастающих волн рейдеров, дронов и шагоходов.</p>
+            <button id="btn-play-solo" class="btn btn-primary full-btn" type="button">В БОЙ · СТАРТ КОНВОЯ</button>
+          </div>
+        </div>
+
+        <!-- Online Room Mode Card -->
+        <div class="mode-card">
+          <div class="mode-card-inner">
+            <h2>
+              <span id="lbl-online-title">ОНЛАЙН-КОМНАТА</span>
+              <span style="color:var(--amber-hi);font-size:13px;">02</span>
+            </h2>
+            <p id="lbl-online-desc">Совместная защита конвоя по коду комнаты и ссылке-приглашению (?room=КОД).</p>
+            <div class="online-actions">
+              <button id="btn-create-room" class="btn btn-amber" type="button">СОЗДАТЬ КОМНАТУ</button>
+              <input id="input-room-code" class="text-input" type="text" maxlength="8" placeholder="КОД (НАПР. TR42K)" autocomplete="off">
+              <button id="btn-join-room" class="btn" type="button">ВОЙТИ</button>
+            </div>
+
+            <div id="room-box" class="room-box hidden">
+              <div class="room-code-row">
+                <div>
+                  <div style="font-size:11px;color:var(--muted);letter-spacing:0.08em;" id="lbl-room-your-code">КОД КОМНАТЫ</div>
+                  <div id="room-code-display" class="room-code-big">-----</div>
+                </div>
+                <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                  <button id="btn-copy-invite" class="btn btn-sm" type="button">СКОПИРОВАТЬ ССЫЛКУ</button>
+                  <button id="btn-leave-room" class="btn btn-sm" type="button">ВЫЙТИ</button>
+                </div>
+              </div>
+              <div id="room-status-line" class="room-status-line">...</div>
+              <div id="room-roster" class="room-roster"></div>
+              <button id="btn-start-online" class="btn btn-primary full-btn" type="button">ЗАПУСТИТЬ КОНВОЙ В КОМНАТЕ</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </main>
+
+    <footer class="menu-footer">
+      <span>ТРАЛЫЧ · СИЛА, КОТОРАЯ ПЕРЕВОЗИТ · WEBGL / THREE.JS</span>
+      <span id="lbl-loading-state">WEBGL READY · 3D LOWBOY 120T</span>
+    </footer>
+  </section>
+
+  <!-- ==================== IN-GAME HUD ==================== -->
+  <div id="hud" class="hidden">
+    <div class="hud-top">
+      <div class="hud-panel">
+        <div class="hud-cargo-head">
+          <span id="hud-lbl-cargo">ГРУЗ 120Т</span>
+          <span id="hud-cargo-val">100%</span>
+        </div>
+        <div class="bar-track">
+          <div id="hud-cargo-bar" class="bar-fill cargo"></div>
+        </div>
+        <div class="hud-wave-line">
+          <span id="hud-wave-label">ВОЛНА 1</span>
+          <span id="hud-sector-label">ПОГРУЗКА · КАРЬЕР</span>
+        </div>
+        <div id="hud-online-badge" class="hud-wave-line" style="display:none;color:#86efac;"></div>
+      </div>
+
+      <div class="hud-center-top">
+        <div class="hud-score-pill">
+          <div class="hud-score-item">
+            <span class="k" id="hud-lbl-wave">ВОЛНА</span>
+            <span class="v red" id="hud-wave-num">1</span>
+          </div>
+          <div class="hud-score-item">
+            <span class="k" id="hud-lbl-score">СЧЁТ</span>
+            <span class="v" id="hud-score-num">0</span>
+          </div>
+          <div class="hud-score-item">
+            <span class="k" id="hud-lbl-kills">ЦЕЛИ</span>
+            <span class="v" id="hud-kills-num">0</span>
+          </div>
+        </div>
+        <div id="hud-overdrive-pill" class="overdrive-pill">НЕГАБАРИТ ×2 АКТИВЕН</div>
+      </div>
+
+      <div class="hud-right-top">
+        <div class="hud-btn-row">
+          <button id="hud-btn-lang" class="pill-btn" type="button">EN</button>
+          <button id="hud-btn-mute" class="pill-btn" type="button">🔊</button>
+          <button id="hud-btn-pause" class="pill-btn" type="button">ПАУЗА</button>
+        </div>
+        <div id="kill-feed" class="kill-feed"></div>
+      </div>
+    </div>
+
+    <div class="hud-bottom">
+      <div class="hud-vitals">
+        <div class="radar-wrap">
+          <canvas id="radar-canvas" width="86" height="86"></canvas>
+        </div>
+        <div class="hud-panel vitals-bars">
+          <div class="vital-row">
+            <div class="lbl-line"><span id="hud-lbl-hp">ЗДОРОВЬЕ</span><span id="hud-hp-val">100</span></div>
+            <div class="bar-track" style="height:8px;"><div id="hud-hp-bar" class="bar-fill hp"></div></div>
+          </div>
+          <div class="vital-row">
+            <div class="lbl-line"><span id="hud-lbl-armor">БРОНЯ</span><span id="hud-armor-val">50</span></div>
+            <div class="bar-track" style="height:8px;"><div id="hud-armor-bar" class="bar-fill armor"></div></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="hud-arsenal">
+        <div class="hud-panel escort-box ready" id="hud-escort-box">
+          <div class="escort-head">
+            <span id="hud-lbl-escort">МАШИНА ПРИКРЫТИЯ [E]</span>
+            <span id="hud-escort-status" style="color:var(--red-hi);">ГОТОВА</span>
+          </div>
+          <div class="bar-track" style="height:9px;">
+            <div id="hud-escort-bar" class="bar-fill escort"></div>
+          </div>
+        </div>
+
+        <div class="hud-panel" style="display:flex;align-items:center;gap:12px;">
+          <div class="ammo-readout">
+            <span id="hud-ammo-cur">30</span><span id="hud-ammo-max" class="small"> / 30</span>
+          </div>
+          <div id="hud-weapon-name" style="font-family:var(--head-font);font-size:14px;letter-spacing:0.05em;color:var(--ink);">1 · СТРОПАЛЬЩИК</div>
+        </div>
+
+        <div class="weapon-strip">
+          <button id="wpn-btn-1" class="wpn-btn active" type="button">
+            <span class="wname" id="hud-w1-name">1 · СТРОПАЛЬЩИК</span>
+            <span class="wsub" id="hud-w1-sub">АКТ / 30 ЗАР.</span>
+          </button>
+          <button id="wpn-btn-2" class="wpn-btn" type="button">
+            <span class="wname" id="hud-w2-name">2 · ТАКЕЛАЖ 120Т</span>
+            <span class="wsub" id="hud-w2-sub">ТЯЖ. ДРОБОВИК / 8</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Dynamic Crosshair & Overlays -->
+  <div id="crosshair" class="hidden" aria-hidden="true">
+    <div class="ch-dot"></div>
+    <div class="ch-line t"></div>
+    <div class="ch-line b"></div>
+    <div class="ch-line l"></div>
+    <div class="ch-line r"></div>
+  </div>
+  <div id="hit-marker" aria-hidden="true"></div>
+  <div id="wave-banner"></div>
+  <div id="lock-hint" class="hidden">Кликните по экрану для захвата мыши (или водите мышью для прицела)</div>
+  <div id="popups-layer" aria-hidden="true"></div>
+
+  <!-- Mobile / iPhone Touch Controls -->
+  <div id="touch-controls">
+    <div id="touch-joy-zone" class="touch-joy-zone" aria-label="Move Joystick">
+      <div id="touch-joy-knob" class="touch-joy-knob"></div>
+    </div>
+    <div class="touch-buttons">
+      <button id="touch-btn-escort" class="touch-btn escort" type="button">ПРИКРЫТИЕ</button>
+      <button id="touch-btn-wpn" class="touch-btn" type="button">1/2</button>
+      <button id="touch-btn-reload" class="touch-btn" type="button">R</button>
+      <button id="touch-btn-fire" class="touch-btn fire" type="button">ОГОНЬ</button>
+    </div>
+  </div>
+
+  <!-- ==================== LEADERBOARD MODAL ==================== -->
+  <div id="modal-leaderboard" class="modal-backdrop hidden">
+    <div class="modal-panel">
+      <div class="hazard-bar"></div>
+      <div class="modal-head">
+        <h2 id="lbl-lb-title">ТАБЛИЦА РЕКОРДОВ · ТРАЛЫЧ</h2>
+        <button id="btn-close-lb" class="btn btn-sm" type="button">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="lb-meta-row">
+          <span id="lb-source-badge" class="lb-source-badge">...</span>
+          <button id="btn-lb-refresh" class="btn btn-sm" type="button">ОБНОВИТЬ</button>
+        </div>
+        <div id="lb-content"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== BRIEFING & CONTROLS MODAL ==================== -->
+  <div id="modal-briefing" class="modal-backdrop hidden">
+    <div class="modal-panel">
+      <div class="hazard-bar"></div>
+      <div class="modal-head">
+        <h2 id="lbl-briefing-title">БРИФИНГ КОНВОЯ · МАРШРУТ РФ</h2>
+        <button id="btn-close-briefing" class="btn btn-sm" type="button">✕</button>
+      </div>
+      <div class="modal-body">
+        <img class="briefing-photo" src="./assets/heavy-transport-wide.webp" alt="Тягач ТРАЛЫЧ с экскаватором на трале" onerror="this.style.display='none';">
+        <h3 id="lbl-briefing-services" style="font-family:var(--head-font);margin:0 0 10px;font-size:17px;letter-spacing:0.06em;color:var(--amber-hi);">СЕРВИСЫ ТРАЛЫЧ В БОЮ</h3>
+        <div class="briefing-grid">
+          <div class="brief-card"><h3 id="srv1-title">Разрешение на негабарит</h3><p id="srv1-desc"></p></div>
+          <div class="brief-card"><h3 id="srv2-title">Машина прикрытия [E]</h3><p id="srv2-desc"></p></div>
+          <div class="brief-card"><h3 id="srv3-title">Такелаж и стропальные работы</h3><p id="srv3-desc"></p></div>
+          <div class="brief-card"><h3 id="srv4-title">Маршрут РФ · Погрузка → Объект · ЭДО</h3><p id="srv4-desc"></p></div>
+        </div>
+        <h3 id="lbl-controls-title" style="font-family:var(--head-font);margin:14px 0 10px;font-size:17px;letter-spacing:0.06em;color:var(--red-hi);">УПРАВЛЕНИЕ</h3>
+        <div class="controls-cols">
+          <div class="controls-box">
+            <h4 id="lbl-ctrl-desktop">Клавиатура и мышь (Mac / ПК):</h4>
+            <ul id="list-ctrl-desktop"></ul>
+          </div>
+          <div class="controls-box">
+            <h4 id="lbl-ctrl-mobile">Сенсорный экран (iPhone / планшет):</h4>
+            <ul id="list-ctrl-mobile"></ul>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== PAUSE OVERLAY ==================== -->
+  <div id="pause-overlay" class="overlay-center hidden">
+    <div class="modal-panel" style="width:min(400px,100%);">
+      <div class="hazard-bar"></div>
+      <div class="modal-head">
+        <h2 id="lbl-pause-title">ПАУЗА · КОНВОЙ НА СТОПЕ</h2>
+        <button id="pause-btn-lang" class="pill-btn" type="button">EN</button>
+      </div>
+      <div class="modal-body pause-actions">
+        <button id="btn-pause-resume" class="btn btn-primary full-btn" type="button">ПРОДОЛЖИТЬ РЕЙД</button>
+        <button id="btn-pause-restart" class="btn full-btn" type="button">НАЧАТЬ ЗАНОВО</button>
+        <button id="btn-pause-mute" class="btn full-btn" type="button">🔊 ЗВУК</button>
+        <button id="btn-pause-quit" class="btn full-btn" type="button">В ГЛАВНОЕ МЕНЮ</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== GAME OVER / VICTORY OVERLAY ==================== -->
+  <div id="gameover-overlay" class="overlay-center hidden">
+    <div class="modal-panel" style="width:min(480px,100%);">
+      <div class="hazard-bar"></div>
+      <div class="modal-head">
+        <h2 id="lbl-go-title">РЕЙД ОСТАНОВЛЕН</h2>
+        <button id="go-btn-lang" class="pill-btn" type="button">EN</button>
+      </div>
+      <div class="modal-body">
+        <p id="lbl-go-reason" style="margin:0 0 10px;color:var(--muted);font-size:14px;"></p>
+        <div id="lbl-go-rank" class="rank-banner">ОПЫТНЫЙ СТРОПАЛЬЩИК</div>
+        <div class="summary-grid">
+          <div class="summary-stat"><div class="k" id="lbl-stat-score">ИТОГОВЫЙ СЧЁТ</div><div class="v" id="go-score">0</div></div>
+          <div class="summary-stat"><div class="k" id="lbl-stat-wave">ВОЛН ПРОЙДЕНО</div><div class="v" id="go-wave">1</div></div>
+          <div class="summary-stat"><div class="k" id="lbl-stat-kills">ЦЕЛЕЙ УНИЧТОЖЕНО</div><div class="v" id="go-kills">0</div></div>
+          <div class="summary-stat"><div class="k" id="lbl-stat-cargo">СОХРАННОСТЬ ГРУЗА</div><div class="v" id="go-cargo">0%</div></div>
+        </div>
+        <div class="submit-row">
+          <input id="go-callsign" class="text-input" type="text" maxlength="20" value="ТРАЛЫЧ-01">
+          <button id="btn-submit-score" class="btn btn-amber" type="button">ЗАПИСАТЬ В РЕЙТИНГ</button>
+        </div>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:8px;">
+          <button id="btn-go-retry" class="btn btn-primary" style="flex:1;" type="button">ЕЩЁ РЕЙД</button>
+          <button id="btn-go-lb" class="btn" style="flex:1;" type="button">РЕЙТИНГ</button>
+          <button id="btn-go-menu" class="btn" style="flex:1;" type="button">В МЕНЮ</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script type="module" src="./game.js"></script>
+</body>
+</html>
