@@ -165,4 +165,40 @@ export class SoundEngine {
   playUiClick() {
     this._tone(620, 740, 0.04, 'triangle', 0.08);
   }
+
+  // Old-school 8-bit / chiptune retro arcade SFX for 2D РЕТРО mode
+  playRetroBlaster(overdrive = false) {
+    this._tone(overdrive ? 980 : 760, overdrive ? 420 : 260, 0.075, 'square', overdrive ? 0.13 : 0.11);
+  }
+
+  playRetroSlug() {
+    this._tone(240, 52, 0.22, 'square', 0.18);
+    this._tone(140, 34, 0.28, 'sawtooth', 0.16, 0.03);
+  }
+
+  playRetroExplosion(heavy = false) {
+    this._tone(heavy ? 140 : 220, 28, heavy ? 0.36 : 0.22, 'square', heavy ? 0.18 : 0.13);
+    this._noise(heavy ? 0.32 : 0.18, heavy ? 520 : 880, 'lowpass', heavy ? 0.22 : 0.15);
+  }
+
+  playRetroPickup() {
+    this._tone(587, 587, 0.06, 'square', 0.11, 0);
+    this._tone(880, 880, 0.06, 'square', 0.11, 0.06);
+    this._tone(1174, 1174, 0.12, 'square', 0.13, 0.12);
+  }
+
+  playRetroEscort() {
+    this._tone(165, 165, 0.35, 'square', 0.2, 0);
+    this._tone(220, 220, 0.35, 'square', 0.16, 0);
+    this._tone(440, 880, 0.16, 'square', 0.14, 0.18);
+    this._tone(880, 440, 0.16, 'square', 0.14, 0.36);
+    this._tone(440, 920, 0.22, 'square', 0.14, 0.54);
+  }
+
+  playRetroWave() {
+    this._tone(392, 392, 0.08, 'square', 0.11, 0);
+    this._tone(523, 523, 0.08, 'square', 0.11, 0.09);
+    this._tone(659, 659, 0.08, 'square', 0.11, 0.18);
+    this._tone(784, 784, 0.18, 'square', 0.13, 0.27);
+  }
 }

@@ -135,6 +135,7 @@ export class TralychNet {
       kills: Math.max(0, Math.min(99999, Math.floor(Number(payload.kills) || 0))),
       cargoPct: Math.max(0, Math.min(100, Math.floor(Number(payload.cargoPct) || 0))),
       mode: payload.mode === 'online' ? 'online' : 'solo',
+      version: (payload.version === '2d' || payload.version === 'retro2d') ? '2d' : '3d',
       lang: payload.lang === 'en' ? 'en' : 'ru',
       ts: Date.now()
     };

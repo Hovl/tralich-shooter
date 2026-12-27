@@ -13,6 +13,8 @@
 </head>
 <body>
   <canvas id="game-canvas" aria-label="Тралыч 3D WebGL Game Canvas"></canvas>
+  <canvas id="retro-canvas" class="hidden" aria-label="Тралыч 2D Retro Arcade Canvas"></canvas>
+  <div id="retro-scanlines" class="retro-scanlines hidden" aria-hidden="true"></div>
   <div class="screen-vignette" aria-hidden="true"></div>
   <div id="damage-flash" aria-hidden="true"></div>
 
@@ -20,6 +22,7 @@
     <div class="fallback-box">
       <h2 style="font-family:var(--head-font);color:var(--red-hi);margin-top:0;">WEBGL 3D</h2>
       <p id="webgl-fallback-msg">Для запуска 3D-сцены требуется поддержка WebGL в браузере.</p>
+      <button id="btn-fallback-2d" class="btn btn-primary full-btn" type="button" style="margin-top:14px;">ИГРАТЬ В 2D РЕТРО / PLAY 2D RETRO</button>
     </div>
   </div>
 
@@ -79,13 +82,36 @@
       </div>
 
       <div class="mode-stack">
+        <!-- Pre-Start Game Version Selector: 3D WEBGL vs 2D РЕТРО -->
+        <div class="mode-card version-card">
+          <div class="hazard-bar"></div>
+          <div class="mode-card-inner" style="padding:14px 16px;">
+            <div class="version-select-label" id="lbl-mode-select-title">ВЫБЕРИТЕ ВЕРСИЮ ИГРЫ</div>
+            <div class="version-toggle-grid" role="group" aria-labelledby="lbl-mode-select-title">
+              <button id="btn-mode-3d" class="version-option active" type="button" aria-pressed="true" data-game-version="3d">
+                <span class="ver-top-row">
+                  <span class="ver-badge" id="lbl-mode-3d-title">3D WEBGL</span>
+                  <span class="ver-tag tag-3d">FPS</span>
+                </span>
+                <span class="ver-sub" id="lbl-mode-3d-sub">FPS КОНВОЙ · ОНЛАЙН</span>
+              </button>
+              <button id="btn-mode-2d" class="version-option retro-opt" type="button" aria-pressed="false" data-game-version="2d">
+                <span class="ver-top-row">
+                  <span class="ver-badge" id="lbl-mode-2d-title">2D РЕТРО</span>
+                  <span class="ver-tag tag-2d">8-BIT</span>
+                </span>
+                <span class="ver-sub" id="lbl-mode-2d-sub">АРКАДА · 360° ПИКСЕЛЬ</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
         <!-- Solo Mode Card -->
         <div class="mode-card">
-          <div class="hazard-bar"></div>
           <div class="mode-card-inner">
             <h2>
               <span id="lbl-solo-title">ОДИНОЧНЫЙ РЕЙД</span>
-              <span style="color:var(--red-hi);font-size:13px;">01</span>
+              <span id="solo-card-index" style="color:var(--red-hi);font-size:13px;">01</span>
             </h2>
             <p id="lbl-solo-desc">Мгновенный старт. Защитите 120-тонный груз от нарастающих волн рейдеров, дронов и шагоходов.</p>
             <button id="btn-play-solo" class="btn btn-primary full-btn" type="button">В БОЙ · СТАРТ КОНВОЯ</button>
@@ -93,7 +119,7 @@
         </div>
 
         <!-- Online Room Mode Card -->
-        <div class="mode-card">
+        <div class="mode-card" id="online-mode-card">
           <div class="mode-card-inner">
             <h2>
               <span id="lbl-online-title">ОНЛАЙН-КОМНАТА</span>
@@ -164,12 +190,17 @@
             <span class="k" id="hud-lbl-kills">ЦЕЛИ</span>
             <span class="v" id="hud-kills-num">0</span>
           </div>
+          <div class="hud-score-item mode-tag-item">
+            <span class="k" id="hud-lbl-mode">РЕЖИМ</span>
+            <span class="v mode-badge-val" id="hud-mode-badge">3D</span>
+          </div>
         </div>
         <div id="hud-overdrive-pill" class="overdrive-pill">НЕГАБАРИТ ×2 АКТИВЕН</div>
       </div>
 
       <div class="hud-right-top">
         <div class="hud-btn-row">
+          <button id="hud-btn-crt" class="pill-btn hidden" type="button">CRT: ВКЛ</button>
           <button id="hud-btn-lang" class="pill-btn" type="button">EN</button>
           <button id="hud-btn-mute" class="pill-btn" type="button">🔊</button>
           <button id="hud-btn-pause" class="pill-btn" type="button">ПАУЗА</button>
@@ -206,11 +237,11 @@
           </div>
         </div>
 
-        <div class="hud-panel" style="display:flex;align-items:center;gap:12px;">
+        <div class="hud-panel hud-ammo-panel">
           <div class="ammo-readout">
             <span id="hud-ammo-cur">30</span><span id="hud-ammo-max" class="small"> / 30</span>
           </div>
-          <div id="hud-weapon-name" style="font-family:var(--head-font);font-size:14px;letter-spacing:0.05em;color:var(--ink);">1 · СТРОПАЛЬЩИК</div>
+          <div id="hud-weapon-name" class="hud-weapon-name">1 · СТРОПАЛЬЩИК</div>
         </div>
 
         <div class="weapon-strip">
@@ -246,6 +277,7 @@
       <div id="touch-joy-knob" class="touch-joy-knob"></div>
     </div>
     <div class="touch-buttons">
+      <button id="touch-btn-crt" class="touch-btn hidden" type="button">CRT</button>
       <button id="touch-btn-escort" class="touch-btn escort" type="button">ПРИКРЫТИЕ</button>
       <button id="touch-btn-wpn" class="touch-btn" type="button">1/2</button>
       <button id="touch-btn-reload" class="touch-btn" type="button">R</button>
@@ -329,7 +361,10 @@
         <button id="go-btn-lang" class="pill-btn" type="button">EN</button>
       </div>
       <div class="modal-body">
-        <p id="lbl-go-reason" style="margin:0 0 10px;color:var(--muted);font-size:14px;"></p>
+        <p id="lbl-go-reason" style="margin:0 0 8px;color:var(--muted);font-size:14px;"></p>
+        <div id="go-mode-row" class="go-mode-row">
+          <span id="lbl-go-mode" class="go-mode-pill">3D WEBGL</span>
+        </div>
         <div id="lbl-go-rank" class="rank-banner">ОПЫТНЫЙ СТРОПАЛЬЩИК</div>
         <div class="summary-grid">
           <div class="summary-stat"><div class="k" id="lbl-stat-score">ИТОГОВЫЙ СЧЁТ</div><div class="v" id="go-score">0</div></div>

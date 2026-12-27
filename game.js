@@ -2,6 +2,7 @@ import * as THREE from './vendor/three.module.min.js';
 import { t, getLang, setLang } from './i18n.js';
 import { SoundEngine } from './audio.js';
 import { TralychNet } from './net.js';
+import { TralychRetro2D } from './retro2d.js';
 
 const CONFIG = {
   corridorHalfWidth: 12.2,
@@ -11,6 +12,8 @@ const CONFIG = {
   truckZ: -3.5,
   cargoBox: { minX: -7.0, maxX: -1.5, minY: 0.15, maxY: 4.8, minZ: -7.8, maxZ: 6.0 },
   escortCooldown: 14,
+  maxPitchUp: 1.45,
+  maxPitchDown: -1.35,
   weapons: {
     1: { id: 1, mag: 30, fireRate: 0.135, reload: 1.25, dmg: 34, spread: 0.012, splash: 0 },
     2: { id: 2, mag: 8, fireRate: 0.62, reload: 1.75, dmg: 125, spread: 0.004, splash: 4.5 }
@@ -20,7 +23,50 @@ const CONFIG = {
 
 function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
 function lerp(a, b, s) { return a + (b - a) * s; }
-function rand(a, b) { return a + Math.random() * (b - a); }
+function rand(a, b) { return a + Math.random() * (b - a) * 1; }
+function safeNum(val, fallback = 0) {
+  const n = Number(val);
+  return Number.isFinite(n) ? n : fallback;
+}
+function safeInt(val, fallback = 0) {
+  return Math.round(safeNum(val, fallback));
+}
+
+// ==================== SMOOTH PROCEDURAL GEOMETRY TOOLKIT (C2) ====================
+// Exact quarter-round smooth beveled box with analytic spherical corner normals (zero faceted bevels!)
+function buildRoundedBoxGeometry(w, h, d, radius = 0.14, seg = 2) {
+  const r = clamp(radius, 0.004, Math.min(w, h, d) * 0.48);
+  const hx = w * 0.5 - r;
+  const hy = h * 0.5 - r;
+  const hz = d * 0.5 - r;
+  const s = clamp(Math.round(seg), 1, 3);
+  const N = s * 2 + 1;
+  const core = 0.5 / N;
+  const geo = new THREE.BoxGeometry(1, 1, 1, N, N, N);
+  const pos = geo.attributes.position;
+  const norm = geo.attributes.normal;
+  const p = new THREE.Vector3();
+  const q = new THREE.Vector3();
+  const n = new THREE.Vector3();
+  for (let i = 0; i < pos.count; i++) {
+    p.fromBufferAttribute(pos, i);
+    q.set(clamp(p.x, -core, core), clamp(p.y, -core, core), clamp(p.z, -core, core));
+    n.set(p.x - q.x, p.y - q.y, p.z - q.z);
+    const nl = n.length();
+    if (nl > 1e-6) n.divideScalar(nl);
+    else n.fromBufferAttribute(norm, i).normalize();
+    pos.setXYZ(
+      i,
+      (q.x / core) * hx + n.x * r,
+      (q.y / core) * hy + n.y * r,
+      (q.z / core) * hz + n.z * r
+    );
+    norm.setXYZ(i, n.x, n.y, n.z);
+  }
+  pos.needsUpdate = true;
+  norm.needsUpdate = true;
+  return geo;
+}
 
 // ==================== PROCEDURAL TEXTURES ====================
 function makeRoadTexture() {
@@ -166,9 +212,12 @@ function makeLabelSprite(text, accent = '#ff5744') {
 class TralychShooterGame {
   constructor() {
     this.canvas = document.getElementById('game-canvas');
+    this.retroCanvas = document.getElementById('retro-canvas');
     this.sound = new SoundEngine();
     this.lang = getLang();
     this.state = 'menu'; // menu | playing | paused | gameover
+    this.selectedVersion = '3d'; // '3d' | '2d' (pre-start selector)
+    this.activeVersion = '3d';   // '3d' | '2d' (currently running/last run)
     this.runMode = 'solo'; // solo | online
     this.callsign = this._loadCallsign();
     this.roomCode = null;
@@ -176,6 +225,7 @@ class TralychShooterGame {
     this.scoreSubmitted = false;
     this.lastEndOutcome = null;
     this.victoryTimer = 0;
+    this._geoCache = new Map();
 
     // Gameplay state
     this.player = {
@@ -227,13 +277,25 @@ class TralychShooterGame {
     // Input state
     this.keys = new Set();
     this.mouseDown = false;
+    this.mouseRightDown = false;
+    this.mouseClient = { x: window.innerWidth * 0.5, y: window.innerHeight * 0.5 };
     this.pointerLocked = false;
     this.hasLockedOnce = false;
     this.touchMove = { x: 0, y: 0, active: false };
     this.touchFire = false;
     this.touchLookId = null;
     this.touchLookLast = { x: 0, y: 0 };
+    this.touchFireAim = { active: false, id: null, lastX: 0, lastY: 0, totalDx: 0, totalDy: 0 };
     this.lastMouse = { x: null, y: null };
+
+    // Old-school 2D Retro Engine (C3)
+    this.retro2d = new TralychRetro2D(this.retroCanvas, this.sound, {
+      onHudUpdate: (h) => this._updateHudFromRetro(h),
+      onBanner: (text, amber, dur) => this.showBanner(text, amber, dur),
+      onKillFeed: (text) => this._addKillFeed(text),
+      onHitMarker: (crit) => this._flashHitMarker(crit),
+      onEndGame: (outcome) => this._endGameFromRetro(outcome)
+    });
 
     // Init networking
     this.net = new TralychNet({
@@ -251,6 +313,7 @@ class TralychShooterGame {
     this._applyLanguage();
     this._updateMuteButtons();
     this._updateCallsignInputs();
+    this._updateVersionSelectorUI();
 
     // Auto-detect server vs static & ?room=CODE invite param
     this._bootstrapNetwork();
@@ -264,14 +327,162 @@ class TralychShooterGame {
     window.__TRALYCH_GAME__ = {
       getState: () => this._getDebugState(),
       getDetailedState: () => this._getDetailedDebugState(),
-      startSolo: () => this.startGame('solo'),
-      fireWeapon: () => this._fireWeapon(),
+      triangleBudget: () => {
+        const flags = ['env','enemy','drone','heavy','buggy','projectile','escort','crane','container','gantry','lamp','mast','sign','cone','barrier','road','lane','truck','excavat','weapon','slab','parked','debris','light'];
+        const sum = (o) => { let t = 0; o.traverse(x => { if (x.isMesh) { const g = x.geometry; if (!g) return; const c = g.index ? g.index.count : (g.attributes.position ? g.attributes.position.count : 0); t += c / 3; } }); return Math.round(t); };
+        if (this.activeVersion === '2d') return { mode: '2d' };
+        const counts = {};
+        const top = [];
+        for (const c of this.scene.children) {
+          const s = sum(c);
+          const nm = (c.name || c.type || 'anon').toLowerCase();
+          let cat = 'other'; for (const f of flags) if (nm.includes(f)) { cat = f; break; }
+          counts[cat] = (counts[cat] || 0) + s;
+          if (s > 200) top.push({ n: nm.slice(0, 24), s });
+        }
+        counts['_scene_total'] = sum(this.scene);
+        top.sort((a, b) => b.s - a.s);
+        counts['_top'] = top.slice(0, 20);
+        const envG = this.scene.children.find(c => (c.name || '').includes('env'));
+        if (envG) {
+          const envTop = [];
+          let meshTot = 0, childTot = envG.children.length;
+          for (const c of envG.children) { const s = sum(c); meshTot += s; if (s > 50) envTop.push({ t: (c.type || '').slice(0, 6), n: (c.name || '') .slice(0, 22), s, c: c.children ? c.children.length : 0 }); }
+          counts['_env'] = envTop.sort((a, b) => b.s - a.s).slice(0, 22);
+          counts['_env_child_count'] = childTot;
+          counts['_env_mesh_sum'] = meshTot;
+          // how many child groups exist and total distinct geometry signatures
+          const sig = new Set();
+          for (const c of envG.children) c.traverse(x => { if (x.isMesh && x.geometry) sig.add(x.geometry.uuid); });
+          counts['_env_distinct_geo'] = sig.size;
+        }
+        const truckG = this.scene.children.find(c => (c.name || '').includes('truck'));
+        if (truckG) {
+          const tt = [];
+          for (const c of truckG.children) { const s = sum(c); if (s > 500) tt.push({ t: (c.type || '').slice(0, 6), n: (c.name || '').slice(0, 22), s, c: c.children ? c.children.length : 0 }); }
+          counts['_truck'] = tt.sort((a, b) => b.s - a.s).slice(0, 18);
+        }
+        return counts;
+      },
+      getRetroState: () => this.retro2d.getDebugState(),
+      selectVersion: (v) => this.setSelectedVersion(v),
+      quitToMenu: () => this.quitToMenu(),
+      startSolo: (ver) => this.startGame('solo', ver || this.selectedVersion),
+      startRetro2d: () => { this.setSelectedVersion('2d'); this.startGame('solo', '2d'); },
+      fireWeapon: () => (this.activeVersion === '2d' ? this.retro2d.fireWeapon() : this._fireWeapon()),
       switchWeapon: (id) => this.setWeapon(id),
       triggerEscort: () => this.triggerEscortStrike(),
+      triggerEscortStrike: () => this.triggerEscortStrike(),
       setLanguage: (l) => { setLang(l); this.lang = l; this._applyLanguage(); },
-      spawnTestEnemy: (type, x, z) => this._spawnEnemy(type || 'buggy', x ?? 0, z ?? -14),
-      setWaveForTest: (n) => { this._clearEntities(); this._startWave(Math.max(1, Math.min(CONFIG.maxWaves, Number(n) || 1))); },
+      toggleCRT: () => this.toggleRetroCRT(),
+      setAim: (yaw, pitch) => {
+        if (this.activeVersion === '2d') {
+          this.retro2d.player.angle = Number(yaw) || 0;
+        } else {
+          this.player.yaw = Number(yaw) || 0;
+          if (typeof pitch === 'number') this.player.pitch = clamp(pitch, CONFIG.maxPitchDown, CONFIG.maxPitchUp);
+          this.camera.rotation.order = 'YXZ';
+          this.camera.rotation.y = this.player.yaw;
+          this.camera.rotation.x = this.player.pitch;
+          this.camera.updateMatrixWorld();
+        }
+      },
+      spawnCloseEnemy: (type, dx, dz, yOverride) => {
+        if (this.activeVersion === '2d') {
+          return this.retro2d.spawnCloseEnemyForTest(type, dx ?? 0, dz ?? -26);
+        }
+        const d = (typeof dz === 'number' && Math.abs(dz) >= 1.2) ? Math.abs(dz) : (Math.abs(Number(dx)) || 2.4);
+        const h = (typeof yOverride === 'number') ? yOverride : ((typeof dz === 'number' && dz > 1.2) ? dz : 4.1);
+        return this._spawnCloseEnemy3D(type || 'drone', d, h);
+      },
+      spawnCloseEnemyForTest: (type, dist, height) => {
+        if (this.activeVersion === '2d') {
+          return this.retro2d.spawnCloseEnemyForTest(type, dist ?? 28, -(height ?? 28));
+        }
+        return this._spawnCloseEnemy3D(type || 'drone', dist ?? 2.1, height ?? 4.2);
+      },
+      aimCameraAtLastEnemy: () => {
+        const e = this.enemies[this.enemies.length - 1];
+        if (!e || e.dead) return null;
+        const t = e.type === 'heavy' ? e.y + 2.0 : (e.type === 'buggy' ? e.y + 1.15 : e.y);
+        const yaw = Math.atan2(-(e.x - this.player.x), -(e.z - this.player.z));
+        const pitch = clamp(Math.atan2(t - this.player.y, Math.hypot(e.x - this.player.x, e.z - this.player.z)), CONFIG.maxPitchDown, CONFIG.maxPitchUp);
+        this.recoil = 0;
+        this.player.yaw = yaw;
+        this.player.pitch = pitch;
+        this.camera.position.set(this.player.x, this.player.y, this.player.z);
+        this.camera.rotation.order = 'YXZ';
+        this.camera.rotation.y = yaw;
+        this.camera.rotation.x = pitch;
+        this.camera.updateMatrixWorld(true);
+        return { yaw: +yaw.toFixed(3), pitch: +pitch.toFixed(3), ey: +e.y.toFixed(2), dist: +Math.hypot(e.x - this.player.x, e.z - this.player.z).toFixed(2) };
+      },
+      aimFireCloseEnemy: (type) => {
+        // C1 verification hook: aim precisely at the most recently spawned close enemy and fire until it dies
+        const e = this.enemies[this.enemies.length - 1];
+        if (!e || e.dead) return { kills: this.kills, alive: 0 };
+        const t = e.type === 'heavy' ? e.y + 2.0 : (e.type === 'buggy' ? e.y + 1.15 : e.y);
+        const yaw = Math.atan2(-(e.x - this.player.x), -(e.z - this.player.z));
+        const pitch = clamp(Math.atan2(t - this.player.y, Math.hypot(e.x - this.player.x, e.z - this.player.z)), CONFIG.maxPitchDown, CONFIG.maxPitchUp);
+        this.player.yaw = yaw;
+        this.player.pitch = pitch;
+        this.camera.rotation.order = 'YXZ';
+        this.camera.rotation.y = yaw;
+        this.camera.rotation.x = pitch;
+        this.camera.updateMatrixWorld();
+        let fired = 0;
+        for (let i = 0; i < 16 && this.kills < 999; i++) {
+          this.fireTimer = 0;
+          this._fireWeapon();
+          fired++;
+          if (e.dead) break;
+          if (i % 4 === 3) {
+            this._updateEnemies(1 / 24, performance.now() * 0.001);
+          }
+        }
+        return { kills: this.kills, targetHp: Math.round(e.hp), alive: e.dead ? 0 : 1, fired, pitch: +pitch.toFixed(2) };
+      },
+      spawnTestEnemy: (type, x, z) => {
+        if (this.activeVersion === '2d') {
+          return this.retro2d.spawnEnemy(type || 'buggy', x ?? 140, z ?? 60);
+        }
+        return this._spawnEnemy(type || 'buggy', x ?? 0, z ?? -14);
+      },
+      spawnEnemyForTest: (type, x, z) => {
+        if (this.activeVersion === '2d') {
+          return this.retro2d.spawnEnemy(type || 'buggy', x ?? 140, z ?? 60);
+        }
+        return this._spawnEnemy(type || 'buggy', x ?? 0, z ?? -14);
+      },
+      applyRetroDamageForTest: (target, amt) => {
+        if (this.activeVersion !== '2d') return;
+        if (target === 'cargo') this.retro2d._damageCargo(Number(amt) || 100);
+        else this.retro2d._damagePlayer(Number(amt) || 200);
+      },
+      setWaveForTest: (n) => {
+        if (this.activeVersion === '2d') {
+          this.retro2d.enemies = [];
+          this.retro2d.bullets = [];
+          this.retro2d.enemyBullets = [];
+          this.retro2d._startWave(Math.max(1, Math.min(CONFIG.maxWaves, Number(n) || 1)));
+          return;
+        }
+        this._clearEntities();
+        this._startWave(Math.max(1, Math.min(CONFIG.maxWaves, Number(n) || 1)));
+      },
       setupFinalWaveClearForTest: () => {
+        if (this.activeVersion === '2d') {
+          this.retro2d.enemies = [];
+          this.retro2d.bullets = [];
+          this.retro2d.enemyBullets = [];
+          this.retro2d.wave = CONFIG.maxWaves;
+          this.retro2d.waveState = 'active';
+          this.retro2d.spawnQueue = [];
+          this.retro2d.spawnTimer = 0;
+          this.retro2d.spawnEnemy('buggy', this.retro2d.player.x, Math.max(42, this.retro2d.player.y - 24));
+          this.retro2d._aimAtNearestEnemy();
+          return;
+        }
         this._clearEntities();
         this.wave = CONFIG.maxWaves;
         this.waveState = 'active';
@@ -291,7 +502,8 @@ class TralychShooterGame {
           samples.push(Array.from(px));
         }
         return { width: w, height: h, samples, triangles: this.renderer.info.render.triangles, drawCalls: this.renderer.info.render.calls };
-      }
+      },
+      sample2DPixels: () => this.retro2d.samplePixels()
     };
   }
 
@@ -342,10 +554,10 @@ class TralychShooterGame {
         antialias: true,
         powerPreference: 'high-performance'
       });
-      this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+      this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, window.innerWidth <= 640 ? 1.0 : 1.25));
       this.renderer.setSize(window.innerWidth, window.innerHeight, false);
-      this.renderer.shadowMap.enabled = true;
-      this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+      this.renderer.shadowMap.enabled = window.innerWidth > 640;
+      this.renderer.shadowMap.type = THREE.PCFShadowMap;
       this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
       this.renderer.toneMappingExposure = 1.18;
       this.webglReady = true;
@@ -356,61 +568,107 @@ class TralychShooterGame {
     }
 
     const aspect = window.innerWidth / window.innerHeight;
+    this._instDummy = new THREE.Object3D();
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0x0c0f14);
-    this.scene.fog = new THREE.FogExp2(0x10141c, 0.0138);
+    this.scene.fog = new THREE.FogExp2(0x161b24, 0.0115);
+
+    // Smooth industrial dusk-horizon gradient sky dome (replaces flat black sky so smooth silhouettes & lighting pop cleanly!)
+    const skyCanvas = document.createElement('canvas');
+    skyCanvas.width = 8;
+    skyCanvas.height = 256;
+    const sctx = skyCanvas.getContext('2d');
+    const sg = sctx.createLinearGradient(0, 0, 0, 256);
+    sg.addColorStop(0.0, '#0e131c');
+    sg.addColorStop(0.45, '#1e2736');
+    sg.addColorStop(0.72, '#3a3436');
+    sg.addColorStop(0.88, '#593632');
+    sg.addColorStop(1.0, '#1a1d23');
+    sctx.fillStyle = sg;
+    sctx.fillRect(0, 0, 8, 256);
+    const skyTex = new THREE.CanvasTexture(skyCanvas);
+    skyTex.colorSpace = THREE.SRGBColorSpace;
+    const skyDome = new THREE.Mesh(
+      new THREE.SphereGeometry(118, 20, 12),
+      new THREE.MeshBasicMaterial({ map: skyTex, side: THREE.BackSide, fog: false, depthWrite: false })
+    );
+    this.scene.add(skyDome);
 
     this.camera = new THREE.PerspectiveCamera(aspect < 0.8 ? 82 : 66, aspect, 0.1, 240);
     this.camera.position.set(9.5, 4.2, 11.5);
     this.camera.lookAt(0, 2.2, -4);
     this.scene.add(this.camera);
 
-    // Lighting — dramatic dark industrial night highway with crisp visibility & cinematic rig illumination
-    const hemi = new THREE.HemisphereLight(0xd2e0f2, 0x232834, 1.55);
+    // Lighting — smooth industrial dusk/night highway with studio reflections & crisp silhouettes
+    const hemi = new THREE.HemisphereLight(0xdbe6f5, 0x282e3a, 1.85);
     this.scene.add(hemi);
 
-    const keyLight = new THREE.DirectionalLight(0xfff6ea, 2.25);
+    const keyLight = new THREE.DirectionalLight(0xfff8ee, 2.35);
     keyLight.position.set(12, 28, 18);
-    keyLight.castShadow = true;
-    keyLight.shadow.mapSize.set(1024, 1024);
-    keyLight.shadow.camera.left = -28;
-    keyLight.shadow.camera.right = 28;
-    keyLight.shadow.camera.top = 28;
-    keyLight.shadow.camera.bottom = -28;
+    keyLight.castShadow = window.innerWidth > 640;
+    keyLight.shadow.mapSize.set(512, 512);
+    keyLight.shadow.camera.left = -22;
+    keyLight.shadow.camera.right = 22;
+    keyLight.shadow.camera.top = 22;
+    keyLight.shadow.camera.bottom = -22;
+    keyLight.shadow.bias = -0.0005;
     this.scene.add(keyLight);
 
-    const crimsonRim = new THREE.DirectionalLight(0xe53935, 0.42);
+    const crimsonRim = new THREE.DirectionalLight(0xe53935, 0.52);
     crimsonRim.position.set(-16, 12, -18);
     this.scene.add(crimsonRim);
 
-    const fillBlue = new THREE.DirectionalLight(0x7ba6d6, 0.9);
-    fillBlue.position.set(10, 12, 24);
+    const fillBlue = new THREE.DirectionalLight(0x8ab4e6, 1.05);
+    fillBlue.position.set(10, 14, 24);
     this.scene.add(fillBlue);
 
+    // Soft studio environment map (PMREM) so rounded/beveled surfaces have silky specular highlights
+    try {
+      const pmrem = new THREE.PMREMGenerator(this.renderer);
+      const envScene = new THREE.Scene();
+      envScene.background = new THREE.Color(0x161b24);
+      const topGlow = new THREE.Mesh(
+        new THREE.SphereGeometry(18, 16, 12),
+        new THREE.MeshBasicMaterial({ color: 0xfff4e0, side: THREE.BackSide })
+      );
+      topGlow.position.set(4, 16, 6);
+      envScene.add(topGlow);
+      const rimGlow = new THREE.Mesh(
+        new THREE.SphereGeometry(12, 14, 10),
+        new THREE.MeshBasicMaterial({ color: 0x5275a0, side: THREE.BackSide })
+      );
+      rimGlow.position.set(-14, 6, -10);
+      envScene.add(rimGlow);
+      const envRT = pmrem.fromScene(envScene, 0.04);
+      this.scene.environment = envRT.texture;
+      pmrem.dispose();
+    } catch (_) {}
+
     // Dedicated clean white-gold key light illuminating the 120-ton Тралыч rig & excavator
-    this.rigLight = new THREE.PointLight(0xfff1d6, 42, 26, 1.25);
-    this.rigLight.position.set(-1, 6.2, 4.5);
+    this.rigLight = new THREE.PointLight(0xfff1d6, 54, 28, 1.2);
+    this.rigLight.position.set(-1.2, 6.4, 4.8);
     this.scene.add(this.rigLight);
 
-    // Shared Materials
+    // Shared Smooth PBR Materials (explicit flatShading: false, clean smooth highlights & balanced roughness/metalness)
     this.M = {
-      red: new THREE.MeshStandardMaterial({ color: 0xe53935, roughness: 0.42, metalness: 0.28 }),
-      redHi: new THREE.MeshStandardMaterial({ color: 0xff5744, emissive: 0xe53935, emissiveIntensity: 0.55, roughness: 0.35 }),
-      redDark: new THREE.MeshStandardMaterial({ color: 0xa82623, roughness: 0.55, metalness: 0.22 }),
-      amber: new THREE.MeshStandardMaterial({ color: 0xe89d28, roughness: 0.5, metalness: 0.2 }),
-      amberGlow: new THREE.MeshStandardMaterial({ color: 0xf5b041, emissive: 0xf15a0a, emissiveIntensity: 1.1 }),
-      steel: new THREE.MeshStandardMaterial({ color: 0x4f5662, roughness: 0.45, metalness: 0.65 }),
-      steelDark: new THREE.MeshStandardMaterial({ color: 0x252830, roughness: 0.78, metalness: 0.35 }),
-      dark: new THREE.MeshStandardMaterial({ color: 0x181a1f, roughness: 0.88 }),
-      tire: new THREE.MeshStandardMaterial({ color: 0x141519, roughness: 0.95 }),
-      glass: new THREE.MeshStandardMaterial({ color: 0x9ec0dc, roughness: 0.18, metalness: 0.65 }),
-      concrete: new THREE.MeshStandardMaterial({ color: 0x3b4049, roughness: 0.9 }),
-      lampWarm: new THREE.MeshStandardMaterial({ color: 0xfff1d0, emissive: 0xffcf7a, emissiveIntensity: 2.2 }),
-      enemyCore: new THREE.MeshStandardMaterial({ color: 0xff3b30, emissive: 0xe53935, emissiveIntensity: 1.6, roughness: 0.25 }),
-      enemyArmor: new THREE.MeshStandardMaterial({ color: 0x2b2429, roughness: 0.55, metalness: 0.5 }),
-      enemyOrange: new THREE.MeshStandardMaterial({ color: 0xf15a0a, emissive: 0xd94400, emissiveIntensity: 0.65, roughness: 0.4 }),
-      cyanGlow: new THREE.MeshStandardMaterial({ color: 0x38bdf8, emissive: 0x0284c7, emissiveIntensity: 1.2 }),
-      greenGlow: new THREE.MeshStandardMaterial({ color: 0x2ecc71, emissive: 0x16a34a, emissiveIntensity: 1.2 })
+      red: new THREE.MeshStandardMaterial({ color: 0xe53935, roughness: 0.28, metalness: 0.34, envMapIntensity: 1.15, flatShading: false }),
+      redHi: new THREE.MeshStandardMaterial({ color: 0xff5744, emissive: 0xe53935, emissiveIntensity: 0.62, roughness: 0.22, metalness: 0.22, flatShading: false }),
+      redDark: new THREE.MeshStandardMaterial({ color: 0xa82623, roughness: 0.42, metalness: 0.3, flatShading: false }),
+      amber: new THREE.MeshStandardMaterial({ color: 0xf5b238, roughness: 0.3, metalness: 0.26, envMapIntensity: 1.1, flatShading: false }),
+      amberGlow: new THREE.MeshStandardMaterial({ color: 0xffc45c, emissive: 0xf15a0a, emissiveIntensity: 1.25, roughness: 0.2, flatShading: false }),
+      steel: new THREE.MeshStandardMaterial({ color: 0x828c9d, roughness: 0.28, metalness: 0.72, envMapIntensity: 1.28, flatShading: false }),
+      steelDark: new THREE.MeshStandardMaterial({ color: 0x2c323e, roughness: 0.48, metalness: 0.45, envMapIntensity: 0.9, flatShading: false }),
+      chrome: new THREE.MeshStandardMaterial({ color: 0xdce4ee, roughness: 0.12, metalness: 0.92, envMapIntensity: 1.5, flatShading: false }),
+      dark: new THREE.MeshStandardMaterial({ color: 0x1d2129, roughness: 0.66, metalness: 0.18, flatShading: false }),
+      tire: new THREE.MeshStandardMaterial({ color: 0x171a21, roughness: 0.8, metalness: 0.06, flatShading: false }),
+      glass: new THREE.MeshStandardMaterial({ color: 0xaad4f0, roughness: 0.08, metalness: 0.78, envMapIntensity: 1.55, flatShading: false }),
+      concrete: new THREE.MeshStandardMaterial({ color: 0x464e5a, roughness: 0.8, metalness: 0.06, flatShading: false }),
+      lampWarm: new THREE.MeshStandardMaterial({ color: 0xfff3d6, emissive: 0xffcf7a, emissiveIntensity: 2.3, roughness: 0.2, flatShading: false }),
+      enemyCore: new THREE.MeshStandardMaterial({ color: 0xff3b30, emissive: 0xe53935, emissiveIntensity: 1.65, roughness: 0.18, metalness: 0.2, flatShading: false }),
+      enemyArmor: new THREE.MeshStandardMaterial({ color: 0x453b48, roughness: 0.32, metalness: 0.52, envMapIntensity: 1.15, flatShading: false }),
+      enemyOrange: new THREE.MeshStandardMaterial({ color: 0xf15a0a, emissive: 0xd94400, emissiveIntensity: 0.78, roughness: 0.26, metalness: 0.3, flatShading: false }),
+      cyanGlow: new THREE.MeshStandardMaterial({ color: 0x38bdf8, emissive: 0x0284c7, emissiveIntensity: 1.25, roughness: 0.2, flatShading: false }),
+      greenGlow: new THREE.MeshStandardMaterial({ color: 0x2ecc71, emissive: 0x16a34a, emissiveIntensity: 1.25, roughness: 0.2, flatShading: false })
     };
 
     this.glowTex = makeGlowTexture();
@@ -421,33 +679,169 @@ class TralychShooterGame {
     window.addEventListener('resize', () => this._onResize());
   }
 
-  _box(w, h, d, mat, x = 0, y = 0, z = 0, cast = true) {
-    const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+  _getCachedGeo(key, builder) {
+    let g = this._geoCache.get(key);
+    if (!g) {
+      g = builder();
+      this._geoCache.set(key, g);
+    }
+    return g;
+  }
+
+  _rbox(w, h, d, mat, x = 0, y = 0, z = 0, radius = null, cast = true, seg = 2) {
+    const r = radius !== null ? radius : Math.min(0.22, Math.min(w, h, d) * 0.22);
+    const key = `rb_${w.toFixed(2)}_${h.toFixed(2)}_${d.toFixed(2)}_${r.toFixed(2)}_${seg}`;
+    const geo = this._getCachedGeo(key, () => buildRoundedBoxGeometry(w, h, d, r, seg));
+    const m = new THREE.Mesh(geo, mat);
     m.position.set(x, y, z);
     m.castShadow = cast;
     m.receiveShadow = true;
     return m;
   }
 
-  _cyl(r, len, mat, seg = 14) {
-    const m = new THREE.Mesh(new THREE.CylinderGeometry(r, r, len, seg), mat);
-    m.castShadow = true;
+  _box(w, h, d, mat, x = 0, y = 0, z = 0, cast = true) {
+    const r = Math.min(0.14, Math.min(w, h, d) * 0.16);
+    if (!cast || r < 0.015 || Math.min(w, h, d) < 0.24) {
+      const key = `bx_${w.toFixed(2)}_${h.toFixed(2)}_${d.toFixed(2)}`;
+      const geo = this._getCachedGeo(key, () => new THREE.BoxGeometry(w, h, d));
+      const m = new THREE.Mesh(geo, mat);
+      m.position.set(x, y, z);
+      m.castShadow = cast;
+      m.receiveShadow = true;
+      return m;
+    }
+    return this._rbox(w, h, d, mat, x, y, z, r, cast, 1);
+  }
+
+  _cyl(r, len, mat, seg = 18) {
+    return this._cylRT(r, r, len, mat, seg);
+  }
+
+  _cylRT(rTop, rBot, len, mat, seg = 18) {
+    const key = `cy_${rTop.toFixed(2)}_${rBot.toFixed(2)}_${len.toFixed(2)}_${seg}`;
+    const geo = this._getCachedGeo(key, () => new THREE.CylinderGeometry(rTop, rBot, len, seg));
+    const m = new THREE.Mesh(geo, mat);
+    m.castShadow = false;
     m.receiveShadow = true;
     return m;
   }
 
+  _sphere(r, mat, wSeg = 16, hSeg = 12) {
+    const key = `sp_${r.toFixed(2)}_${wSeg}_${hSeg}`;
+    const geo = this._getCachedGeo(key, () => new THREE.SphereGeometry(r, wSeg, hSeg));
+    const m = new THREE.Mesh(geo, mat);
+    m.castShadow = false;
+    m.receiveShadow = true;
+    return m;
+  }
+
+  _capsule(r, len, mat, capSeg = 4, radSeg = 12) {
+    const key = `cp_${r.toFixed(2)}_${len.toFixed(2)}_${capSeg}_${radSeg}`;
+    const geo = this._getCachedGeo(key, () => new THREE.CapsuleGeometry(r, len, capSeg, radSeg));
+    const m = new THREE.Mesh(geo, mat);
+    m.castShadow = false;
+    m.receiveShadow = true;
+    return m;
+  }
+
+  _torus(r, tube, mat, radSeg = 6, tubSeg = 16) {
+    const key = `tr_${r.toFixed(2)}_${tube.toFixed(2)}_${radSeg}_${tubSeg}`;
+    const geo = this._getCachedGeo(key, () => new THREE.TorusGeometry(r, tube, radSeg, tubSeg));
+    const m = new THREE.Mesh(geo, mat);
+    m.castShadow = false;
+    m.receiveShadow = true;
+    return m;
+  }
+
+  _tube(pts, radius, mat, tubSeg = 10, radSeg = 10) {
+    const key = `tb_${radius.toFixed(2)}_${tubSeg}_${radSeg}_${pts.flat().map(v => v.toFixed(2)).join(',')}`;
+    const geo = this._getCachedGeo(key, () => {
+      const curve = new THREE.CatmullRomCurve3(pts.map(([px, py, pz]) => new THREE.Vector3(px, py, pz)));
+      return new THREE.TubeGeometry(curve, tubSeg, radius, radSeg, false);
+    });
+    const m = new THREE.Mesh(geo, mat);
+    m.castShadow = false;
+    m.receiveShadow = true;
+    return m;
+  }
+
+  _mergeStaticMeshes(group, keepShadow = false, skipSet = null) {
+    group.updateMatrixWorld(true);
+    const byMat = new Map();
+    const toRemove = [];
+    const inv = new THREE.Matrix4().copy(group.matrixWorld).invert();
+    const visit = (node) => {
+      if (node !== group && node.isGroup) return; // preserve child subgroups (wheels, boom, beacons)
+      if (node.isMesh && !node.isLight && (!skipSet || !skipSet.has(node)) && node.geometry && node.material && !Array.isArray(node.material)) {
+        const mat = node.material;
+        const key = mat.uuid + (node.castShadow ? '_S' : '_N');
+        let bucket = byMat.get(key);
+        if (!bucket) { bucket = { mat, cast: node.castShadow, items: [] }; byMat.set(key, bucket); }
+        bucket.items.push(node);
+      }
+    };
+    for (const child of group.children) visit(child);
+    const v = new THREE.Vector3();
+    const n = new THREE.Vector3();
+    const nMat = new THREE.Matrix3();
+    const localMat = new THREE.Matrix4();
+    for (const bucket of byMat.values()) {
+      if (bucket.items.length < 2) continue;
+      let totalVerts = 0;
+      for (const mesh of bucket.items) {
+        const g = mesh.geometry;
+        totalVerts += g.index ? g.index.count : g.attributes.position.count;
+      }
+      const posArr = new Float32Array(totalVerts * 3);
+      const normArr = new Float32Array(totalVerts * 3);
+      const uvArr = new Float32Array(totalVerts * 2);
+      let offset = 0;
+      for (const mesh of bucket.items) {
+        localMat.multiplyMatrices(inv, mesh.matrixWorld);
+        nMat.getNormalMatrix(localMat);
+        const g = mesh.geometry;
+        const pAttr = g.attributes.position;
+        const nAttr = g.attributes.normal;
+        const uAttr = g.attributes.uv;
+        const idx = g.index;
+        const count = idx ? idx.count : pAttr.count;
+        for (let k = 0; k < count; k++) {
+          const vi = idx ? idx.getX(k) : k;
+          v.fromBufferAttribute(pAttr, vi).applyMatrix4(localMat);
+          nAttr ? n.fromBufferAttribute(nAttr, vi).applyMatrix3(nMat).normalize() : n.set(0, 1, 0);
+          posArr[offset * 3] = v.x; posArr[offset * 3 + 1] = v.y; posArr[offset * 3 + 2] = v.z;
+          normArr[offset * 3] = n.x; normArr[offset * 3 + 1] = n.y; normArr[offset * 3 + 2] = n.z;
+          if (uAttr) { uvArr[offset * 2] = uAttr.getX(vi); uvArr[offset * 2 + 1] = uAttr.getY(vi); }
+          offset++;
+        }
+        toRemove.push(mesh);
+      }
+      const mergedGeo = new THREE.BufferGeometry();
+      mergedGeo.setAttribute('position', new THREE.BufferAttribute(posArr, 3));
+      mergedGeo.setAttribute('normal', new THREE.BufferAttribute(normArr, 3));
+      mergedGeo.setAttribute('uv', new THREE.BufferAttribute(uvArr, 2));
+      const mergedMesh = new THREE.Mesh(mergedGeo, bucket.mat);
+      mergedMesh.castShadow = keepShadow && bucket.cast;
+      mergedMesh.receiveShadow = true;
+      group.add(mergedMesh);
+    }
+    for (const m of toRemove) group.remove(m);
+  }
+
   _buildEnvironment() {
     const env = new THREE.Group();
+    env.name = 'envgroup';
     this.scene.add(env);
     this.envGroup = env;
     this.scrollingProps = [];
     this.gantryBeacons = [];
+    this._instScrollGroups = [];
 
-    // Ground quarry floor
-    const ground = this._box(240, 1, 240, new THREE.MeshStandardMaterial({ color: 0x1a1e26, roughness: 1 }), 0, -0.5, -30, false);
+    const groundGeo = this._getCachedGeo('env_ground', () => new THREE.BoxGeometry(240, 0.5, 240));
+    const ground = new THREE.Mesh(groundGeo, new THREE.MeshStandardMaterial({ color: 0x1a1e26, roughness: 1 }));
+    ground.position.set(0, -0.26, -30);
     env.add(ground);
 
-    // Main heavy-haul highway asphalt
     this.roadTex = makeRoadTexture();
     const roadMat = new THREE.MeshStandardMaterial({ map: this.roadTex, roughness: 0.88, metalness: 0.08 });
     const road = new THREE.Mesh(new THREE.PlaneGeometry(28, 190), roadMat);
@@ -456,84 +850,185 @@ class TralychShooterGame {
     road.receiveShadow = true;
     env.add(road);
 
-    // Industrial hazard shoulders & concrete jersey barriers
+    // Industrial hazard shoulders & concrete jersey barriers — INSTANCED (5 draw calls total)
     const chevronMat = new THREE.MeshStandardMaterial({ map: makeChevronTexture(), roughness: 0.8 });
+    const barrierSlots = [];
     for (const side of [-1, 1]) {
-      for (let z = -76; z <= 26; z += 6) {
-        const barrier = this._box(0.9, 1.05, 5.5, this.M.concrete, side * 13.6, 0.52, z, false);
-        const stripe = this._box(0.14, 0.72, 4.8, chevronMat, side * 13.12, 0.58, z, false);
-        const post = this._box(0.25, 1.7, 0.25, this.M.steel, side * 13.8, 0.85, z - 2.5, false);
-        const reflector = this._box(0.3, 0.26, 0.3, side === -1 ? this.M.redHi : this.M.amberGlow, side * 13.8, 1.78, z - 2.5, false);
-        env.add(barrier, stripe, post, reflector);
-      }
+      for (let z = -76; z <= 26; z += 10) barrierSlots.push({ side, z });
     }
+    const bCount = barrierSlots.length;
+    const barrierGeo = this._getCachedGeo('inst_barrier', () => buildRoundedBoxGeometry(0.9, 1.05, 5.5, 0.12, 1));
+    const stripeGeo = this._getCachedGeo('inst_stripe', () => new THREE.BoxGeometry(0.14, 0.72, 4.8));
+    const postGeo = this._getCachedGeo('inst_post', () => new THREE.BoxGeometry(0.25, 1.7, 0.25));
+    const reflGeo = this._getCachedGeo('inst_refl', () => new THREE.BoxGeometry(0.3, 0.26, 0.3));
+    const instBarriers = new THREE.InstancedMesh(barrierGeo, this.M.concrete, bCount);
+    const instStripes = new THREE.InstancedMesh(stripeGeo, chevronMat, bCount);
+    const instPosts = new THREE.InstancedMesh(postGeo, this.M.steel, bCount);
+    const instReflL = new THREE.InstancedMesh(reflGeo, this.M.redHi, bCount / 2);
+    const instReflR = new THREE.InstancedMesh(reflGeo, this.M.amberGlow, bCount / 2);
+    instBarriers.receiveShadow = true;
+    const dummy = this._instDummy;
+    dummy.rotation.set(0, 0, 0);
+    let idxL = 0, idxR = 0;
+    barrierSlots.forEach((slot, i) => {
+      dummy.position.set(slot.side * 13.6, 0.52, slot.z);
+      dummy.scale.set(1, 1, 1);
+      dummy.updateMatrix();
+      instBarriers.setMatrixAt(i, dummy.matrix);
+      dummy.position.set(slot.side * 13.12, 0.58, slot.z);
+      dummy.updateMatrix();
+      instStripes.setMatrixAt(i, dummy.matrix);
+      dummy.position.set(slot.side * 13.8, 0.85, slot.z - 2.5);
+      dummy.updateMatrix();
+      instPosts.setMatrixAt(i, dummy.matrix);
+      dummy.position.set(slot.side * 13.8, 1.78, slot.z - 2.5);
+      dummy.updateMatrix();
+      if (slot.side === -1) instReflL.setMatrixAt(idxL++, dummy.matrix);
+      else instReflR.setMatrixAt(idxR++, dummy.matrix);
+    });
+    instBarriers.instanceMatrix.needsUpdate = true;
+    instStripes.instanceMatrix.needsUpdate = true;
+    instPosts.instanceMatrix.needsUpdate = true;
+    instReflL.instanceMatrix.needsUpdate = true;
+    instReflR.instanceMatrix.needsUpdate = true;
+    env.add(instBarriers, instStripes, instPosts, instReflL, instReflR);
 
-    // Escort traffic cones along shoulders
-    const coneMat = new THREE.MeshStandardMaterial({ color: 0xf15a0a, roughness: 0.5 });
-    for (let z = -66; z <= 20; z += 12) {
-      for (const side of [-1, 1]) {
-        const cone = new THREE.Group();
-        cone.add(this._box(0.65, 0.14, 0.65, this.M.dark, 0, 0.07, 0, false));
-        const top = new THREE.Mesh(new THREE.ConeGeometry(0.26, 0.95, 8), coneMat);
-        top.position.y = 0.58;
-        const band = new THREE.Mesh(new THREE.CylinderGeometry(0.15, 0.2, 0.24, 8), this.M.lampWarm);
-        band.position.y = 0.66;
-        cone.add(top, band);
-        cone.position.set(side * 11.9, 0, z);
-        env.add(cone);
-        this.scrollingProps.push({ obj: cone, speed: 4.2 });
-      }
+    // Escort traffic cones along shoulders — INSTANCED & scrolling (3 draw calls)
+    const coneMat = new THREE.MeshStandardMaterial({ color: 0xf15a0a, roughness: 0.38, metalness: 0.08, flatShading: false });
+    const coneBaseGeo = this._getCachedGeo('cone_base', () => buildRoundedBoxGeometry(0.68, 0.16, 0.68, 0.05, 1));
+    const coneTopGeo = this._getCachedGeo('cone_top', () => new THREE.CylinderGeometry(0.05, 0.27, 1.0, 8));
+    const coneBandGeo = this._getCachedGeo('cone_band', () => new THREE.CylinderGeometry(0.14, 0.21, 0.24, 8));
+    const conePositions = [];
+    for (let z = -66; z <= 20; z += 22) {
+      for (const side of [-1, 1]) conePositions.push({ x: side * 11.9, z });
     }
-
-    // Towering Industrial Floodlight Masts
-    for (let z = -70; z <= 15; z += 22) {
-      for (const side of [-1, 1]) {
-        const mast = new THREE.Group();
-        mast.add(this._box(0.45, 11.5, 0.45, this.M.steelDark, 0, 5.75, 0, false));
-        mast.add(this._box(1.8, 0.4, 0.5, this.M.steel, -side * 0.7, 11.4, 0, false));
-        const lamp = this._box(1.1, 0.38, 0.55, this.M.lampWarm, -side * 1.15, 11.1, 0, false);
-        mast.add(lamp);
-        if (z > -35 && z < 18) {
-          const pt = new THREE.PointLight(0xffd8a4, 28, 34, 1.5);
-          pt.position.set(-side * 1.2, 10.4, 0);
-          mast.add(pt);
-        }
-        mast.position.set(side * 16.2, 0, z);
-        env.add(mast);
-        this.scrollingProps.push({ obj: mast, speed: 4.2 });
+    const nCones = conePositions.length;
+    const instConeBase = new THREE.InstancedMesh(coneBaseGeo, this.M.dark, nCones);
+    const instConeTop = new THREE.InstancedMesh(coneTopGeo, coneMat, nCones);
+    const instConeBand = new THREE.InstancedMesh(coneBandGeo, this.M.lampWarm, nCones);
+    env.add(instConeBase, instConeTop, instConeBand);
+    const coneGrp = {
+      items: conePositions,
+      speed: 4.2,
+      wrapMax: 28,
+      wrapSpan: 102,
+      sync: (items) => {
+        items.forEach((c, i) => {
+          dummy.position.set(c.x, 0.08, c.z); dummy.scale.set(1, 1, 1); dummy.updateMatrix(); instConeBase.setMatrixAt(i, dummy.matrix);
+          dummy.position.set(c.x, 0.6, c.z); dummy.updateMatrix(); instConeTop.setMatrixAt(i, dummy.matrix);
+          dummy.position.set(c.x, 0.66, c.z); dummy.updateMatrix(); instConeBand.setMatrixAt(i, dummy.matrix);
+        });
+        instConeBase.instanceMatrix.needsUpdate = true;
+        instConeTop.instanceMatrix.needsUpdate = true;
+        instConeBand.instanceMatrix.needsUpdate = true;
       }
-    }
+    };
+    coneGrp.sync(conePositions);
+    this._instScrollGroups.push(coneGrp);
 
-    // Industrial Shipping Containers on outer flanks
+    // Towering Industrial Floodlight Masts — INSTANCED & scrolling (3 draw calls + 1 shared PointLight)
+    const mastPoleGeo = this._getCachedGeo('mast_pole', () => new THREE.CylinderGeometry(0.2, 0.3, 11.6, 8));
+    const mastArmGeo = this._getCachedGeo('mast_arm', () => buildRoundedBoxGeometry(1.85, 0.42, 0.56, 0.1, 1));
+    const mastLampGeo = this._getCachedGeo('mast_lamp', () => buildRoundedBoxGeometry(1.15, 0.42, 0.58, 0.12, 1));
+    const mastSlots = [];
+    for (let z = -68; z <= 16; z += 28) {
+      for (const side of [-1, 1]) mastSlots.push({ side, z });
+    }
+    const nMasts = mastSlots.length;
+    const instMastPole = new THREE.InstancedMesh(mastPoleGeo, this.M.steelDark, nMasts);
+    const instMastArm = new THREE.InstancedMesh(mastArmGeo, this.M.steel, nMasts);
+    const instMastLamp = new THREE.InstancedMesh(mastLampGeo, this.M.lampWarm, nMasts);
+    env.add(instMastPole, instMastArm, instMastLamp);
+    const mastGrp = {
+      items: mastSlots,
+      speed: 4.2,
+      wrapMax: 26,
+      wrapSpan: 98,
+      sync: (items) => {
+        items.forEach((ms, i) => {
+          dummy.position.set(ms.side * 16.2, 5.8, ms.z); dummy.scale.set(1, 1, 1); dummy.updateMatrix(); instMastPole.setMatrixAt(i, dummy.matrix);
+          dummy.position.set(ms.side * 15.5, 11.4, ms.z); dummy.updateMatrix(); instMastArm.setMatrixAt(i, dummy.matrix);
+          dummy.position.set(ms.side * 15.02, 11.1, ms.z); dummy.updateMatrix(); instMastLamp.setMatrixAt(i, dummy.matrix);
+        });
+        instMastPole.instanceMatrix.needsUpdate = true;
+        instMastArm.instanceMatrix.needsUpdate = true;
+        instMastLamp.instanceMatrix.needsUpdate = true;
+      }
+    };
+    mastGrp.sync(mastSlots);
+    this._instScrollGroups.push(mastGrp);
+    const roadFloodLight = new THREE.PointLight(0xffd8a4, 20, 42, 1.35);
+    roadFloodLight.position.set(-12, 9.8, -4);
+    env.add(roadFloodLight);
+
+    // Industrial Shipping Containers on outer flanks — INSTANCED (4 draw calls)
     const contMats = [
-      new THREE.MeshStandardMaterial({ color: 0x262b33, roughness: 0.85 }),
-      new THREE.MeshStandardMaterial({ color: 0x7a1f1d, roughness: 0.78 }),
-      new THREE.MeshStandardMaterial({ color: 0x2c3e50, roughness: 0.82 })
+      new THREE.MeshStandardMaterial({ color: 0x262b33, roughness: 0.72, metalness: 0.25, flatShading: false }),
+      new THREE.MeshStandardMaterial({ color: 0x822220, roughness: 0.68, metalness: 0.22, flatShading: false }),
+      new THREE.MeshStandardMaterial({ color: 0x2c3e50, roughness: 0.74, metalness: 0.25, flatShading: false })
     ];
-    for (let i = 0; i < 10; i++) {
+    const tallContGeo = this._getCachedGeo('cont_tall', () => buildRoundedBoxGeometry(3.0, 4.8, 6.2, 0.16, 1));
+    const lowContGeo = this._getCachedGeo('cont_low', () => buildRoundedBoxGeometry(3.0, 2.6, 6.2, 0.16, 1));
+    const contBuckets = [[], [], []];
+    for (let i = 0; i < 9; i++) {
       const side = i % 2 === 0 ? -1 : 1;
       const cx = side * (20.5 + (i % 3) * 2.2);
-      const cz = -74 + i * 10.5;
-      const h = (i % 3 === 0) ? 4.8 : 2.6;
-      const cont = this._box(3.0, h, 6.2, contMats[i % contMats.length], cx, h / 2, cz, false);
-      env.add(cont);
-      this.scrollingProps.push({ obj: cont, speed: 4.2 });
+      const cz = -74 + i * 11.2;
+      const tall = (i % 3 === 0);
+      const h = tall ? 4.8 : 2.6;
+      contBuckets[i % 3].push({ x: cx, h, z: cz, tall });
     }
+    contBuckets.forEach((items, bi) => {
+      const tallItems = items.filter(it => it.tall);
+      const lowItems = items.filter(it => !it.tall);
+      const list = [];
+      if (tallItems.length > 0) {
+        const im = new THREE.InstancedMesh(tallContGeo, contMats[bi], tallItems.length);
+        env.add(im);
+        list.push({ im, sub: tallItems });
+      }
+      if (lowItems.length > 0) {
+        const im = new THREE.InstancedMesh(lowContGeo, contMats[bi], lowItems.length);
+        env.add(im);
+        list.push({ im, sub: lowItems });
+      }
+      const cGrp = {
+        items,
+        speed: 4.2,
+        wrapMax: 28,
+        wrapSpan: 104,
+        sync: () => {
+          for (const grp of list) {
+            grp.sub.forEach((c, idx) => {
+              dummy.position.set(c.x, c.h / 2, c.z);
+              dummy.scale.set(1, 1, 1);
+              dummy.updateMatrix();
+              grp.im.setMatrixAt(idx, dummy.matrix);
+            });
+            grp.im.instanceMatrix.needsUpdate = true;
+          }
+        }
+      };
+      cGrp.sync();
+      this._instScrollGroups.push(cGrp);
+    });
 
-    // Massive Industrial Gantry Cranes straddling the highway with ТРАЛЫЧ banners (high steel trusses so they frame sky cleanly)
+    // Massive Industrial Gantry Cranes straddling the highway with ТРАЛЫЧ banners (smooth, lightweight)
     const bannerTex = makeTralychBannerTexture();
-    const bannerMat = new THREE.MeshStandardMaterial({ map: bannerTex, roughness: 0.5 });
+    const bannerMat = new THREE.MeshStandardMaterial({ map: bannerTex, roughness: 0.36, metalness: 0.15 });
+    const bannerPlaneGeo = this._getCachedGeo('gantry_banner', () => new THREE.PlaneGeometry(12.2, 3.6));
     for (const gz of [-54, -22, 16]) {
       const gantry = new THREE.Group();
-      gantry.add(this._box(1.2, 16.5, 1.2, this.M.steelDark, -15.8, 8.25, 0, false));
-      gantry.add(this._box(1.2, 16.5, 1.2, this.M.steelDark, 15.8, 8.25, 0, false));
-      gantry.add(this._box(33.5, 1.4, 1.4, this.M.steel, 0, 16.0, 0, false));
-      gantry.add(this._box(22, 0.55, 0.9, this.M.amber, 0, 14.4, 0, false));
-      const sign = new THREE.Mesh(new THREE.BoxGeometry(12.2, 3.6, 0.42), bannerMat);
-      sign.position.set(0, 13.0, 0.65);
+      const colL = this._cylRT(0.52, 0.68, 16.6, this.M.steelDark, 10); colL.position.set(-15.8, 8.3, 0);
+      const colR = this._cylRT(0.52, 0.68, 16.6, this.M.steelDark, 10); colR.position.set(15.8, 8.3, 0);
+      gantry.add(colL, colR);
+      gantry.add(this._rbox(33.5, 1.45, 1.45, this.M.steel, 0, 16.0, 0, 0.22, false, 1));
+      gantry.add(this._rbox(22, 0.58, 0.95, this.M.amber, 0, 14.4, 0, 0.14, false, 1));
+      const sign = new THREE.Mesh(bannerPlaneGeo, bannerMat);
+      sign.position.set(0, 13.0, 0.78);
       gantry.add(sign);
-      const beaconL = this._box(0.65, 0.65, 0.65, this.M.redHi, -15.8, 17.1, 0, false);
-      const beaconR = this._box(0.65, 0.65, 0.65, this.M.redHi, 15.8, 17.1, 0, false);
+      const beaconL = this._sphere(0.42, this.M.redHi, 10, 8); beaconL.position.set(-15.8, 17.15, 0);
+      const beaconR = this._sphere(0.42, this.M.redHi, 10, 8); beaconR.position.set(15.8, 17.15, 0);
       gantry.add(beaconL, beaconR);
       this.gantryBeacons.push(beaconL, beaconR);
       gantry.position.set(0, 0, gz);
@@ -543,245 +1038,351 @@ class TralychShooterGame {
 
     // Russian Highway Route Signs ("М-7 · КАРЬЕР → ОБЪЕКТ · ТРАЛЫЧ 120Т")
     const signTex = makeRouteSignTexture();
-    const signMat = new THREE.MeshStandardMaterial({ map: signTex, roughness: 0.45 });
+    const signMat = new THREE.MeshStandardMaterial({ map: signTex, roughness: 0.35 });
+    const signPlaneGeo = this._getCachedGeo('route_sign_plane', () => new THREE.PlaneGeometry(5.2, 2.1));
     for (const [sx, sz] of [[-13.8, -18], [13.8, -40], [-13.8, 10]]) {
       const postG = new THREE.Group();
-      postG.add(this._box(0.35, 5.2, 0.35, this.M.steel, -1.8, 2.6, 0, false));
-      postG.add(this._box(0.35, 5.2, 0.35, this.M.steel, 1.8, 2.6, 0, false));
-      const board = new THREE.Mesh(new THREE.BoxGeometry(5.2, 2.1, 0.25), signMat);
-      board.position.set(0, 4.5, 0);
-      postG.add(board);
+      const pL = this._cyl(0.16, 5.2, this.M.steel, 8); pL.position.set(-1.8, 2.6, 0);
+      const pR = this._cyl(0.16, 5.2, this.M.steel, 8); pR.position.set(1.8, 2.6, 0);
+      const board = new THREE.Mesh(signPlaneGeo, signMat);
+      board.position.set(0, 4.5, 0.16);
+      postG.add(pL, pR, board);
       postG.position.set(sx + (sx < 0 ? -3.5 : 3.5), 0, sz);
       env.add(postG);
       this.scrollingProps.push({ obj: postG, speed: 4.2 });
     }
 
-    // Quarry jagged dark hills & refinery towers on horizon
-    const hillMat = new THREE.MeshStandardMaterial({ color: 0x1b2029, roughness: 1 });
-    for (let i = 0; i < 16; i++) {
+    // Smooth rounded quarry hills — INSTANCED (1 draw call)
+    const hillMat = new THREE.MeshStandardMaterial({ color: 0x1e232d, roughness: 0.94, flatShading: false });
+    const hillGeo = this._getCachedGeo('quarry_hill', () => new THREE.ConeGeometry(1, 1, 10));
+    const nHills = 12;
+    const instHills = new THREE.InstancedMesh(hillGeo, hillMat, nHills);
+    for (let i = 0; i < nHills; i++) {
       const side = i % 2 === 0 ? -1 : 1;
-      const hill = new THREE.Mesh(
-        new THREE.ConeGeometry(rand(11, 22), rand(10, 24), 6),
-        hillMat
-      );
-      hill.position.set(side * rand(29, 58), rand(4, 9), -82 + i * 7.5);
-      env.add(hill);
+      dummy.position.set(side * rand(30, 58), rand(4, 9), -82 + i * 9.5);
+      dummy.scale.set(rand(12, 22), rand(10, 22), rand(12, 22));
+      dummy.updateMatrix();
+      instHills.setMatrixAt(i, dummy.matrix);
     }
+    instHills.instanceMatrix.needsUpdate = true;
+    env.add(instHills);
 
-    // Distant industrial refinery stacks with blinking crimson beacons
+    // Distant industrial refinery stacks — INSTANCED (2 draw calls)
+    const stackGeo = this._getCachedGeo('ref_stack', () => new THREE.CylinderGeometry(0.85, 1.15, 1, 10));
+    const instStacks = new THREE.InstancedMesh(stackGeo, this.M.steelDark, 5);
+    const beaconGeo = this._getCachedGeo('ref_beacon', () => new THREE.SphereGeometry(0.65, 8, 6));
+    const instStackBeacons = new THREE.InstancedMesh(beaconGeo, this.M.redHi, 5);
     for (let i = 0; i < 5; i++) {
-      const stX = (i - 2) * 16 + rand(-4, 4);
-      const stH = rand(14, 24);
-      env.add(this._box(2.6, stH, 2.6, this.M.steelDark, stX, stH / 2, -92, false));
-      const tip = this._box(0.9, 0.9, 0.9, this.M.redHi, stX, stH + 0.4, -92, false);
-      env.add(tip);
-      this.gantryBeacons.push(tip);
+      const stX = (i - 2) * 16 + rand(-3, 3);
+      const stH = rand(14, 22);
+      dummy.position.set(stX, stH / 2, -92);
+      dummy.scale.set(1, stH, 1);
+      dummy.updateMatrix();
+      instStacks.setMatrixAt(i, dummy.matrix);
+      dummy.position.set(stX, stH + 0.5, -92);
+      dummy.scale.set(1, 1, 1);
+      dummy.updateMatrix();
+      instStackBeacons.setMatrixAt(i, dummy.matrix);
     }
+    instStacks.instanceMatrix.needsUpdate = true;
+    instStackBeacons.instanceMatrix.needsUpdate = true;
+    env.add(instStacks, instStackBeacons);
   }
 
   _buildTralychRig() {
     this.truckGroup = new THREE.Group();
+    this.truckGroup.name = 'truckgroup';
     this.truckWheels = [];
     this.truckBeacons = [];
     this.truckBeams = [];
     this.cargoMeshGroup = new THREE.Group();
 
-    // -------- RED ТРАЛЫЧ TRACTOR CAB (facing -Z down highway) --------
+    // -------- SMOOTH RED ТРАЛЫЧ TRACTOR CAB (facing -Z down highway) --------
     const tractor = new THREE.Group();
-    // Main crimson cab body
-    tractor.add(this._box(2.85, 2.05, 3.0, this.M.red, 0, 2.45, -2.1));
-    // Aerodynamic roof fairing
-    tractor.add(this._box(2.75, 0.78, 2.1, this.M.redDark, 0, 3.72, -1.75));
-    // Windshield (front) + side windows
-    tractor.add(this._box(2.55, 0.92, 0.28, this.M.glass, 0, 2.78, -3.52));
-    tractor.add(this._box(0.2, 0.86, 1.5, this.M.glass, -1.42, 2.78, -2.1));
-    tractor.add(this._box(0.2, 0.86, 1.5, this.M.glass, 1.42, 2.78, -2.1));
-    // Heavy bumper & radiator grille
-    tractor.add(this._box(2.95, 0.65, 0.6, this.M.steelDark, 0, 1.05, -3.65));
-    tractor.add(this._box(2.3, 1.02, 0.22, this.M.dark, 0, 1.88, -3.58));
-    // Side fuel tanks & chassis frame
-    tractor.add(this._box(2.55, 0.68, 4.1, this.M.steelDark, 0, 1.05, -1.2));
-    tractor.add(this._box(0.65, 0.9, 1.8, this.M.steel, -1.42, 1.15, -1.6));
-    tractor.add(this._box(0.65, 0.9, 1.8, this.M.steel, 1.42, 1.15, -1.6));
-    // Dual chrome exhaust stacks
-    const exhL = this._cyl(0.16, 2.4, this.M.steel, 10); exhL.position.set(-1.24, 2.55, -0.78); tractor.add(exhL);
-    const exhR = this._cyl(0.16, 2.4, this.M.steel, 10); exhR.position.set(1.24, 2.55, -0.78); tractor.add(exhR);
-
-    // Headlights + volumetric beams
+    // Smooth rounded crimson cab body (hero silhouette casts shadow)
+    tractor.add(this._rbox(2.88, 2.1, 3.1, this.M.red, 0, 2.45, -2.1, 0.32, true, 3));
+    // Sleek curved aerodynamic roof fairing
+    tractor.add(this._rbox(2.76, 0.86, 2.2, this.M.redDark, 0, 3.74, -1.72, 0.34, false, 2));
+    // Smooth panoramic curved windshield + rounded side windows
+    tractor.add(this._rbox(2.58, 0.98, 0.34, this.M.glass, 0, 2.8, -3.5, 0.14, false, 1));
+    tractor.add(this._rbox(0.24, 0.9, 1.56, this.M.glass, -1.4, 2.78, -2.1, 0.1, false, 1));
+    tractor.add(this._rbox(0.24, 0.9, 1.56, this.M.glass, 1.4, 2.78, -2.1, 0.1, false, 1));
+    // Rounded crimson mudguards/fenders over wheels
     for (const side of [-1, 1]) {
-      const hl = this._box(0.52, 0.34, 0.16, this.M.lampWarm, side * 1.05, 1.2, -3.88, false);
-      tractor.add(hl);
-      const cone = new THREE.Mesh(
-        new THREE.ConeGeometry(2.6, 15, 12, 1, true),
-        new THREE.MeshBasicMaterial({ color: 0xfff0cc, transparent: true, opacity: 0.11, side: THREE.DoubleSide, depthWrite: false })
-      );
+      tractor.add(this._rbox(0.58, 0.55, 1.95, this.M.redDark, side * 1.44, 1.24, -2.88, 0.22, false, 1));
+      tractor.add(this._rbox(0.58, 0.55, 1.95, this.M.redDark, side * 1.44, 1.24, -0.2, 0.22, false, 1));
+    }
+    // Contoured heavy front bumper & smooth rounded radiator grille
+    tractor.add(this._rbox(2.98, 0.68, 0.64, this.M.steelDark, 0, 1.05, -3.66, 0.22, false, 1));
+    tractor.add(this._rbox(2.32, 1.04, 0.28, this.M.dark, 0, 1.88, -3.56, 0.12, false, 1));
+    // Rounded chassis frame & smooth capsule side fuel tanks
+    tractor.add(this._rbox(2.55, 0.72, 4.2, this.M.steelDark, 0, 1.05, -1.2, 0.16, false, 1));
+    const tankL = this._capsule(0.36, 1.35, this.M.chrome, 4, 12); tankL.rotation.x = Math.PI / 2; tankL.position.set(-1.46, 1.12, -1.55);
+    const tankR = this._capsule(0.36, 1.35, this.M.chrome, 4, 12); tankR.rotation.x = Math.PI / 2; tankR.position.set(1.46, 1.12, -1.55);
+    tractor.add(tankL, tankR);
+    // Curved chrome exhaust stacks
+    for (const side of [-1, 1]) {
+      const ex = this._tube([
+        [side * 1.26, 1.25, -0.78],
+        [side * 1.26, 2.55, -0.78],
+        [side * 1.26, 3.65, -0.68]
+      ], 0.15, this.M.chrome, 8, 10);
+      tractor.add(ex);
+    }
+    // Smooth recessed rounded headlights with chrome bezels + volumetric beams
+    const beamMat = new THREE.MeshBasicMaterial({ color: 0xfff0cc, transparent: true, opacity: 0.1, side: THREE.DoubleSide, depthWrite: false });
+    const beamGeo = this._getCachedGeo('truck_beam_cone', () => new THREE.ConeGeometry(2.6, 15, 10, 1, true));
+    for (const side of [-1, 1]) {
+      const hlBezel = this._torus(0.22, 0.06, this.M.chrome, 6, 12);
+      hlBezel.position.set(side * 1.04, 1.22, -3.86);
+      const hlLens = this._sphere(0.22, this.M.lampWarm, 12, 8);
+      hlLens.scale.set(1.1, 0.72, 0.55);
+      hlLens.position.set(side * 1.04, 1.22, -3.84);
+      tractor.add(hlBezel, hlLens);
+      const cone = new THREE.Mesh(beamGeo, beamMat);
       cone.rotation.x = -Math.PI / 2;
-      cone.position.set(side * 1.05, 0.85, -11.2);
+      cone.position.set(side * 1.04, 0.85, -11.2);
       tractor.add(cone);
       this.truckBeams.push(cone);
     }
     // Warm headlight point light
-    this.truckHeadlight = new THREE.PointLight(0xffe4b8, 34, 32, 1.4);
+    this.truckHeadlight = new THREE.PointLight(0xffe4b8, 30, 30, 1.35);
     this.truckHeadlight.position.set(0, 1.5, -5.2);
     tractor.add(this.truckHeadlight);
 
-    // Twin amber flashing roof beacons
+    // Smooth rounded amber roof beacons
     for (const side of [-1, 1]) {
-      const bc = this._box(0.36, 0.34, 0.36, this.M.amberGlow, side * 0.95, 3.98, -1.6, false);
-      tractor.add(bc);
-      this.truckBeacons.push(bc);
+      const base = this._cyl(0.22, 0.12, this.M.steelDark, 12);
+      base.position.set(side * 0.96, 4.14, -1.58);
+      const dome = this._sphere(0.22, this.M.amberGlow, 12, 8);
+      dome.scale.set(1, 1.1, 1);
+      dome.position.set(side * 0.96, 4.28, -1.58);
+      tractor.add(base, dome);
+      this.truckBeacons.push(dome);
     }
-    this.beaconLight = new THREE.PointLight(0xf15a0a, 16, 16, 1.5);
-    this.beaconLight.position.set(0, 4.1, -1.6);
+    this.beaconLight = new THREE.PointLight(0xf15a0a, 16, 18, 1.35);
+    this.beaconLight.position.set(0, 4.35, -1.55);
     tractor.add(this.beaconLight);
 
-    // Тралыч brand banner across roof fairing (rear-facing so player & viewer see it!)
+    // Тралыч brand banner across roof fairing (rear-facing)
     const cabBannerMat = new THREE.MeshStandardMaterial({
       map: makeTralychBannerTexture('>>>ТРАЛЫЧ<<<', '120 ТОНН · МАРШРУТ РФ'),
-      roughness: 0.4
+      roughness: 0.32, metalness: 0.12
     });
-    const cabBanner = new THREE.Mesh(new THREE.BoxGeometry(2.45, 0.78, 0.12), cabBannerMat);
-    cabBanner.position.set(0, 3.22, -0.68);
+    const cabBanner = new THREE.Mesh(this._getCachedGeo('cab_banner', () => new THREE.PlaneGeometry(2.45, 0.82)), cabBannerMat);
+    cabBanner.position.set(0, 3.24, -0.56);
     tractor.add(cabBanner);
 
-    // Wheels helper
-    const addWheel = (parent, wx, wz, r = 0.65, w = 0.46) => {
+    // Smooth rounded wheels with 20-seg tire, contoured sidewall & alloy rims
+    const addWheel = (parent, wx, wz, r = 0.66, w = 0.48) => {
       const wGrp = new THREE.Group();
-      const tire = this._cyl(r, w, this.M.tire, 16);
+      const tire = this._cylRT(r, r, w, this.M.tire, 20);
       tire.rotation.z = Math.PI / 2;
-      const hub = this._cyl(r * 0.52, w + 0.04, this.M.steel, 12);
-      hub.rotation.z = Math.PI / 2;
-      wGrp.add(tire, hub);
+      const shoulder = this._torus(r * 0.84, r * 0.16, this.M.tire, 6, 16);
+      shoulder.rotation.y = Math.PI / 2;
+      const rim = this._cyl(r * 0.56, w + 0.05, this.M.chrome, 14);
+      rim.rotation.z = Math.PI / 2;
+      const hub = this._sphere(r * 0.24, this.M.steel, 10, 8);
+      hub.position.x = wx >= 0 ? w * 0.52 : -w * 0.52;
+      wGrp.add(tire, shoulder, rim, hub);
       wGrp.position.set(wx, r, wz);
       parent.add(wGrp);
       this.truckWheels.push(wGrp);
     };
     for (const wz of [-2.9, -0.2]) {
-      addWheel(tractor, -1.42, wz);
-      addWheel(tractor, 1.42, wz);
+      addWheel(tractor, -1.44, wz);
+      addWheel(tractor, 1.44, wz);
     }
 
-    // -------- LOWBOY TRAILER + 120-TON HEAVY EXCAVATOR CARGO --------
+    // -------- SMOOTH LOWBOY TRAILER + 120-TON EXCAVATOR CARGO --------
     const trailer = new THREE.Group();
-    // Gooseneck & heavy steel lowboy deck
-    trailer.add(this._box(2.25, 0.55, 2.2, this.M.steel, 0, 1.65, 0.65));
-    trailer.add(this._box(2.75, 0.34, 8.2, this.M.steelDark, 0, 1.18, 4.6));
-    // Red side rail stripe
-    trailer.add(this._box(0.18, 0.26, 8.0, this.M.red, -1.4, 1.32, 4.6));
-    trailer.add(this._box(0.18, 0.26, 8.0, this.M.red, 1.4, 1.32, 4.6));
-    // Rear ramps & red-white oversize "НЕГАБАРИТ" board
-    const rampL = this._box(0.72, 0.2, 2.2, this.M.steel, -0.95, 0.96, 9.4);
+    trailer.add(this._rbox(2.3, 0.58, 2.3, this.M.steel, 0, 1.65, 0.65, 0.18, false, 1));
+    trailer.add(this._rbox(2.82, 0.38, 8.3, this.M.steelDark, 0, 1.18, 4.6, 0.12, false, 1));
+    // Smooth crimson side rails
+    trailer.add(this._rbox(0.22, 0.3, 8.1, this.M.red, -1.42, 1.34, 4.6, 0.08, false, 1));
+    trailer.add(this._rbox(0.22, 0.3, 8.1, this.M.red, 1.42, 1.34, 4.6, 0.08, false, 1));
+    // Rounded rear loading ramps
+    const rampL = this._rbox(0.78, 0.22, 2.3, this.M.steel, -0.95, 0.96, 9.42, 0.08, false, 1);
     rampL.rotation.x = 0.28;
-    const rampR = this._box(0.72, 0.2, 2.2, this.M.steel, 0.95, 0.96, 9.4);
+    const rampR = this._rbox(0.78, 0.22, 2.3, this.M.steel, 0.95, 0.96, 9.42, 0.08, false, 1);
     rampR.rotation.x = 0.28;
     trailer.add(rampL, rampR);
 
-    // Rear low bumper strip (compact so the 120-ton excavator silhouette above is NEVER blocked!)
     const oversizeMat = new THREE.MeshStandardMaterial({
       map: makeChevronTexture('#f4f4f5', '#e53935'),
-      roughness: 0.45
+      roughness: 0.36
     });
-    const rearBoard = new THREE.Mesh(new THREE.BoxGeometry(3.1, 0.42, 0.2), oversizeMat);
-    rearBoard.position.set(0, 0.98, 8.82);
+    const rearBoard = new THREE.Mesh(this._getCachedGeo('rear_board', () => new THREE.PlaneGeometry(3.12, 0.46)), oversizeMat);
+    rearBoard.position.set(0, 0.98, 8.92);
     trailer.add(rearBoard);
-    // Rear taillights
-    const tailL = this._box(0.5, 0.26, 0.2, this.M.redHi, -1.28, 1.24, 8.9, false);
-    const tailR = this._box(0.5, 0.26, 0.2, this.M.redHi, 1.28, 1.24, 8.9, false);
-    trailer.add(tailL, tailR);
-
+    for (const side of [-1, 1]) {
+      const tl = this._rbox(0.54, 0.28, 0.22, this.M.redHi, side * 1.26, 1.24, 8.92, 0.1, false, 1);
+      trailer.add(tl);
+    }
     for (const wz of [6.6, 8.0]) {
-      addWheel(trailer, -1.45, wz);
-      addWheel(trailer, 1.45, wz);
+      addWheel(trailer, -1.46, wz);
+      addWheel(trailer, 1.46, wz);
     }
 
-    // 120-Ton Heavy Tracked Excavator (Спецтехника Cargo chained onto the lowboy — bold silhouette!)
+    // -------- SMOOTH 120-TON HEAVY TRACKED EXCAVATOR CARGO --------
     const excav = new THREE.Group();
     excav.position.set(0, 1.35, 4.9);
-    // Crawler tracks
-    excav.add(this._box(0.95, 1.05, 4.3, this.M.dark, -1.22, 0.52, 0));
-    excav.add(this._box(0.95, 1.05, 4.3, this.M.dark, 1.22, 0.52, 0));
-    excav.add(this._box(0.66, 0.45, 3.8, this.M.steelDark, -1.22, 0.56, 0));
-    excav.add(this._box(0.66, 0.45, 3.8, this.M.steelDark, 1.22, 0.56, 0));
-    // Heavy bright amber machinery house + counterweight
-    excav.add(this._box(2.95, 1.65, 3.6, this.M.amber, 0, 1.88, 0.2));
-    excav.add(this._box(2.55, 1.15, 1.35, this.M.steelDark, 0, 2.05, 1.95));
-    // Operator glass cab (tall & bright)
-    excav.add(this._box(1.38, 1.55, 1.75, this.M.amber, -0.78, 3.32, -0.58));
-    excav.add(this._box(1.18, 1.08, 1.38, this.M.glass, -0.78, 3.38, -1.26));
-    // Excavator rear yellow-black hazard stripe & roof beacon
-    const excStripe = new THREE.Mesh(new THREE.BoxGeometry(2.65, 0.42, 0.14), oversizeMat);
-    excStripe.position.set(0, 1.95, 2.66);
+    for (const side of [-1, 1]) {
+      excav.add(this._rbox(1.02, 1.08, 4.45, this.M.dark, side * 1.24, 0.54, 0, 0.24, false, 1));
+      excav.add(this._rbox(0.76, 0.56, 3.9, this.M.steelDark, side * 1.24, 0.56, 0, 0.14, false, 1));
+      for (const rz of [-1.4, 0, 1.4]) {
+        const roller = this._cyl(0.28, 0.96, this.M.steel, 12);
+        roller.rotation.z = Math.PI / 2;
+        roller.position.set(side * 1.24, 0.54, rz);
+        excav.add(roller);
+      }
+    }
+    excav.add(this._rbox(3.02, 1.68, 3.7, this.M.amber, 0, 1.9, 0.22, 0.32, true, 2));
+    excav.add(this._rbox(2.62, 1.22, 1.48, this.M.steelDark, 0, 2.02, 1.98, 0.26, false, 1));
+    excav.add(this._rbox(1.48, 1.62, 1.85, this.M.amber, -0.78, 3.34, -0.58, 0.26, false, 2));
+    excav.add(this._rbox(1.26, 1.14, 1.48, this.M.glass, -0.78, 3.4, -1.22, 0.2, false, 1));
+    const excStripe = new THREE.Mesh(this._getCachedGeo('exc_stripe', () => new THREE.PlaneGeometry(2.68, 0.44)), oversizeMat);
+    excStripe.position.set(0, 1.96, 2.74);
     excav.add(excStripe);
-    const excBeacon = this._box(0.42, 0.42, 0.42, this.M.amberGlow, -0.78, 4.28, -0.4, false);
-    excav.add(excBeacon);
+    const excBeaconBase = this._cyl(0.2, 0.1, this.M.steelDark, 12);
+    excBeaconBase.position.set(-0.78, 4.22, -0.4);
+    const excBeacon = this._sphere(0.22, this.M.amberGlow, 12, 8);
+    excBeacon.position.set(-0.78, 4.38, -0.4);
+    excav.add(excBeaconBase, excBeacon);
     this.truckBeacons.push(excBeacon);
-    // Massive articulated hydraulic boom, stick arm, and crisp steel bucket clearly arched above cab!
-    const boom = this._box(0.66, 0.72, 3.9, this.M.amber, 0.85, 3.55, -1.75);
-    boom.rotation.x = 0.54;
-    const boomTop = this._box(0.64, 0.7, 2.7, this.M.amber, 0.85, 4.82, -3.45);
-    boomTop.rotation.x = -0.62;
-    const bucket = this._box(1.05, 0.88, 1.1, this.M.steel, 0.85, 3.25, -4.55);
-    excav.add(boom, boomTop, bucket);
-    // Red Тралыч heavy tie-down straps securing cargo
-    excav.add(this._box(3.15, 0.22, 0.3, this.M.red, 0, 1.35, 3.45));
-    excav.add(this._box(3.15, 0.22, 0.3, this.M.red, 0, 1.35, 6.1));
 
+    // Smooth curved articulated excavator boom arm, chrome hydraulic pistons, stick arm & contoured steel bucket
+    const boomGrp = new THREE.Group();
+    boomGrp.position.set(0.72, 2.55, -1.35);
+    const boomCurve = this._tube([
+      [0, 0, 0],
+      [0.14, 1.25, -0.85],
+      [0.22, 2.38, -1.95],
+      [0.16, 2.55, -3.05]
+    ], 0.34, this.M.amber, 8, 10);
+    boomCurve.scale.set(1.15, 1, 0.85);
+    boomGrp.add(boomCurve);
+    const pistonBody = this._capsule(0.15, 1.4, this.M.steelDark, 4, 10);
+    pistonBody.position.set(0.04, 1.05, -1.02);
+    pistonBody.rotation.x = 0.72;
+    const pistonRod = this._capsule(0.09, 1.3, this.M.chrome, 4, 10);
+    pistonRod.position.set(0.12, 1.78, -2.02);
+    pistonRod.rotation.x = 0.92;
+    boomGrp.add(pistonBody, pistonRod);
+    const stickArm = this._tube([
+      [0.16, 2.55, -3.05],
+      [0.12, 1.72, -3.82],
+      [0.06, 0.72, -4.32]
+    ], 0.26, this.M.amber, 6, 10);
+    stickArm.scale.set(1.1, 1, 0.88);
+    boomGrp.add(stickArm);
+    for (const [jx, jy, jz] of [[0.16, 2.55, -3.05], [0.06, 0.72, -4.32]]) {
+      const joint = this._sphere(0.36, this.M.steelDark, 12, 8);
+      joint.position.set(jx, jy, jz);
+      boomGrp.add(joint);
+    }
+    const bucketGrp = new THREE.Group();
+    bucketGrp.position.set(0.06, 0.25, -4.45);
+    bucketGrp.rotation.x = 0.35;
+    const bShell = this._rbox(1.28, 0.96, 1.24, this.M.steel, 0, 0, 0, 0.24, false, 1);
+    const bCavity = this._rbox(1.06, 0.72, 1.0, this.M.dark, 0, -0.08, 0.16, 0.18, false, 1);
+    bucketGrp.add(bShell, bCavity);
+    for (let t = -1; t <= 1; t++) {
+      const tooth = this._cylRT(0.06, 0.02, 0.42, this.M.chrome, 8);
+      tooth.rotation.x = Math.PI / 2;
+      tooth.position.set(t * 0.36, -0.34, -0.66);
+      bucketGrp.add(tooth);
+    }
+    boomGrp.add(bucketGrp);
+    excav.add(boomGrp);
+
+    excav.add(this._rbox(3.2, 0.24, 0.34, this.M.red, 0, 1.36, 3.45, 0.1, false, 1));
+    excav.add(this._rbox(3.2, 0.24, 0.34, this.M.red, 0, 1.36, 6.1, 0.1, false, 1));
+    // Batch static same-material meshes on tractor, trailer, and excavator to cut draw calls dramatically while preserving smooth geometry
+    this._mergeStaticMeshes(tractor, true, new Set([...this.truckBeacons, ...this.truckBeams]));
+    this._mergeStaticMeshes(trailer, false);
+    this._mergeStaticMeshes(excav, true, new Set([excBeacon]));
+    this._mergeStaticMeshes(boomGrp, false);
+    this._mergeStaticMeshes(bucketGrp, false);
     this.cargoMeshGroup.add(excav);
     trailer.add(this.cargoMeshGroup);
 
     this.truckGroup.add(tractor, trailer);
-
     // Subtle Cargo Integrity Beacon Ring around lowboy deck (visible in-game, hidden in menu)
     this.cargoRingMat = new THREE.MeshBasicMaterial({ color: 0x2ecc71, transparent: true, opacity: 0.65, side: THREE.DoubleSide });
-    this.cargoRing = new THREE.Mesh(new THREE.RingGeometry(2.2, 2.45, 28), this.cargoRingMat);
+    this.cargoRing = new THREE.Mesh(new THREE.RingGeometry(2.2, 2.45, 24), this.cargoRingMat);
     this.cargoRing.rotation.x = -Math.PI / 2;
     this.cargoRing.position.set(0, 0.45, 4.8);
     this.cargoRing.visible = false;
     this.truckGroup.add(this.cargoRing);
 
-    // Position rig cleanly in the left-center heavy-haul lane at a slight three-quarter hero angle so BOTH the red cab AND yellow excavator read unmistakably AND the right-center highway is wide open for clear enemy visibility!
+    // Position rig cleanly in left-center lane at a clear three-quarter hero angle so BOTH smooth red Тралыч cab AND curved yellow 120t excavator read unmistakably!
     this.truckGroup.position.set(CONFIG.truckX, 0, CONFIG.truckZ);
-    this.truckGroup.rotation.y = 0.16;
-    this.rigLight.position.set(-1.8, 6.2, 5.2);
+    this.truckGroup.rotation.y = -0.64;
+    this.rigLight.position.set(-1.2, 6.2, 4.6);
     this.scene.add(this.truckGroup);
   }
 
   _buildViewmodelWeapons() {
     this.weaponRig = new THREE.Group();
     this.camera.add(this.weaponRig);
-    this.weaponRig.position.set(0.36, -0.28, -0.58);
+    this.weaponRig.position.set(0.34, -0.28, -0.58);
 
-    // Weapon 1: Стропальщик / Rivet Carbine
+    // Weapon 1: Стропальщик / Rivet Carbine — smooth beveled receiver, cylindrical 20-seg barrel, torus muzzle brake, glowing reflex sight
     this.wpnModel1 = new THREE.Group();
-    this.wpnModel1.add(this._box(0.11, 0.14, 0.64, this.M.steelDark, 0, 0, -0.1, false));
-    this.wpnModel1.add(this._box(0.12, 0.12, 0.34, this.M.red, 0, 0.01, -0.22, false));
-    this.wpnModel1.add(this._box(0.04, 0.05, 0.58, this.M.steel, 0.07, 0.02, -0.16, false));
-    this.wpnModel1.add(this._box(0.05, 0.05, 0.42, this.M.steel, 0, 0.04, -0.52, false));
-    this.wpnModel1.add(this._box(0.08, 0.2, 0.1, this.M.dark, 0, -0.15, -0.12, false)); // mag
-    this.wpnModel1.add(this._box(0.05, 0.05, 0.12, this.M.amberGlow, 0, 0.09, -0.22, false)); // sight
+    this.wpnModel1.add(this._rbox(0.12, 0.14, 0.64, this.M.steelDark, 0, 0, -0.1, 0.04, false, 2));
+    this.wpnModel1.add(this._rbox(0.135, 0.125, 0.34, this.M.red, 0, 0.01, -0.2, 0.045, false, 2));
+    const topRail = this._rbox(0.055, 0.06, 0.58, this.M.chrome, 0, 0.035, -0.14, 0.02, false, 1);
+    this.wpnModel1.add(topRail);
+    const barrel1 = this._cyl(0.026, 0.44, this.M.steel, 20);
+    barrel1.rotation.x = Math.PI / 2;
+    barrel1.position.set(0, 0.03, -0.56);
+    const muzzleBrake1 = this._torus(0.032, 0.012, this.M.chrome, 6, 16);
+    muzzleBrake1.position.set(0, 0.03, -0.78);
+    const mag1 = this._rbox(0.085, 0.22, 0.11, this.M.dark, 0, -0.15, -0.12, 0.03, false, 1);
+    mag1.rotation.x = 0.16;
+    const grip1 = this._capsule(0.036, 0.12, this.M.dark, 4, 10);
+    grip1.rotation.x = -0.25;
+    grip1.position.set(0, -0.13, 0.14);
+    const sightFrame = this._torus(0.036, 0.01, this.M.amber, 6, 16);
+    sightFrame.position.set(0, 0.11, -0.22);
+    const sightDot = this._sphere(0.022, this.M.amberGlow, 10, 8);
+    sightDot.position.set(0, 0.11, -0.22);
+    this.wpnModel1.add(barrel1, muzzleBrake1, mag1, grip1, sightFrame, sightDot);
     this.muzzle1 = new THREE.Mesh(
       new THREE.PlaneGeometry(0.32, 0.32),
       new THREE.MeshBasicMaterial({ map: this.glowTex, color: 0xff6b35, transparent: true, opacity: 0, depthWrite: false })
     );
-    this.muzzle1.position.set(0, 0.04, -0.78);
+    this.muzzle1.position.set(0, 0.03, -0.84);
     this.wpnModel1.add(this.muzzle1);
 
-    // Weapon 2: Такелаж 120т / Heavy Slug Cannon
+    // Weapon 2: Такелаж 120т / Heavy Slug Cannon — smooth twin heavy 20-seg barrels, rounded amber cowling & glowing cell core
     this.wpnModel2 = new THREE.Group();
     this.wpnModel2.visible = false;
-    this.wpnModel2.add(this._box(0.22, 0.18, 0.66, this.M.dark, 0, 0, -0.12, false));
-    this.wpnModel2.add(this._box(0.24, 0.12, 0.44, this.M.amber, 0, 0.02, -0.22, false));
-    this.wpnModel2.add(this._box(0.06, 0.06, 0.65, this.M.steel, -0.07, 0.02, -0.54, false));
-    this.wpnModel2.add(this._box(0.06, 0.06, 0.65, this.M.steel, 0.07, 0.02, -0.54, false));
-    this.wpnModel2.add(this._box(0.14, 0.06, 0.24, this.M.redHi, 0, 0.11, -0.22, false));
-    this.wpnModel2.add(this._box(0.14, 0.18, 0.18, this.M.red, 0, -0.14, -0.22, false));
+    this.wpnModel2.add(this._rbox(0.23, 0.19, 0.68, this.M.dark, 0, 0, -0.12, 0.055, false, 2));
+    this.wpnModel2.add(this._rbox(0.25, 0.13, 0.44, this.M.amber, 0, 0.02, -0.22, 0.05, false, 2));
+    for (const side of [-1, 1]) {
+      const hb = this._cyl(0.036, 0.64, this.M.steel, 20);
+      hb.rotation.x = Math.PI / 2;
+      hb.position.set(side * 0.068, 0.02, -0.56);
+      const collar = this._torus(0.04, 0.014, this.M.chrome, 6, 16);
+      collar.position.set(side * 0.068, 0.02, -0.88);
+      this.wpnModel2.add(hb, collar);
+    }
+    this.wpnModel2.add(this._rbox(0.15, 0.065, 0.24, this.M.redHi, 0, 0.12, -0.22, 0.025, false, 1));
+    const cellCore = this._capsule(0.06, 0.14, this.M.red, 4, 10);
+    cellCore.rotation.x = Math.PI / 2;
+    cellCore.position.set(0, -0.14, -0.22);
+    this.wpnModel2.add(cellCore);
     this.muzzle2 = new THREE.Mesh(
       new THREE.PlaneGeometry(0.56, 0.56),
       new THREE.MeshBasicMaterial({ map: this.glowTex, color: 0xffd166, transparent: true, opacity: 0, depthWrite: false })
     );
-    this.muzzle2.position.set(0, 0.03, -0.92);
+    this.muzzle2.position.set(0, 0.02, -0.96);
     this.wpnModel2.add(this.muzzle2);
 
+    this._mergeStaticMeshes(this.wpnModel1, false);
+    this._mergeStaticMeshes(this.wpnModel2, false);
     this.weaponRig.add(this.wpnModel1, this.wpnModel2);
     this.weaponRig.visible = false;
   }
@@ -802,24 +1403,45 @@ class TralychShooterGame {
     on('btn-menu-mute', () => this._toggleMute());
     on('hud-btn-mute', () => this._toggleMute());
     on('btn-pause-mute', () => this._toggleMute());
+    on('hud-btn-crt', () => this.toggleRetroCRT());
+    on('touch-btn-crt', () => this.toggleRetroCRT());
+    on('btn-mode-3d', () => this.setSelectedVersion('3d'));
+    on('btn-mode-2d', () => this.setSelectedVersion('2d'));
+    on('btn-fallback-2d', () => {
+      document.getElementById('webgl-fallback')?.classList.remove('show');
+      this.setSelectedVersion('2d');
+      this.startGame('solo', '2d');
+    });
 
     on('btn-play-solo', () => {
       const cs = this._saveCallsign(document.getElementById('input-callsign')?.value);
       this.net.callsign = cs;
-      this.startGame('solo');
+      this.startGame('solo', this.selectedVersion);
     });
     on('btn-start-online', () => {
       const cs = this._saveCallsign(document.getElementById('input-callsign')?.value);
       this.net.callsign = cs;
-      this.startGame('online');
+      if (this.selectedVersion === '2d') {
+        this.setSelectedVersion('3d');
+        this.showToast(t('onlineRequires3d'));
+      }
+      this.startGame('online', '3d');
     });
 
+    const ensureOnlineSwitchesTo3D = () => {
+      if (this.selectedVersion === '2d') {
+        this.setSelectedVersion('3d');
+        this.showToast(t('onlineRequires3d'));
+      }
+    };
     on('btn-create-room', async () => {
+      ensureOnlineSwitchesTo3D();
       const cs = this._saveCallsign(document.getElementById('input-callsign')?.value);
       const res = await this.net.createRoom(cs);
       if (!res.ok) this.showToast(t(res.error === 'p2p_timeout' || res.error === 'p2p_unavailable' ? 'roomP2PFallback' : 'roomNotFound'));
     });
     on('btn-join-room', async () => {
+      ensureOnlineSwitchesTo3D();
       const code = (document.getElementById('input-room-code')?.value || '').trim();
       const cs = this._saveCallsign(document.getElementById('input-callsign')?.value);
       const res = await this.net.joinRoom(code, cs);
@@ -845,10 +1467,10 @@ class TralychShooterGame {
 
     on('hud-btn-pause', () => this.togglePause());
     on('btn-pause-resume', () => this.resumeGame());
-    on('btn-pause-restart', () => this.startGame(this.runMode));
+    on('btn-pause-restart', () => this.startGame(this.runMode, this.activeVersion));
     on('btn-pause-quit', () => this.quitToMenu());
 
-    on('btn-go-retry', () => this.startGame(this.runMode));
+    on('btn-go-retry', () => this.startGame(this.runMode, this.activeVersion));
     on('btn-go-menu', () => this.quitToMenu());
     on('btn-go-lb', () => this.openLeaderboardModal());
     on('btn-submit-score', () => this._submitCurrentScore());
@@ -856,32 +1478,47 @@ class TralychShooterGame {
     on('wpn-btn-1', () => this.setWeapon(1));
     on('wpn-btn-2', () => this.setWeapon(2));
 
-    // Desktop keyboard & mouse
+    // Desktop keyboard & mouse (C1: edge-free upward pitch & drag-aim support!)
     window.addEventListener('keydown', (e) => this._onKeyDown(e));
-    window.addEventListener('keyup', (e) => this.keys.delete(e.code));
+    window.addEventListener('keyup', (e) => {
+      this.keys.delete(e.code);
+      this.retro2d.keys.delete(e.code);
+    });
+
+    this.canvas.addEventListener('contextmenu', (e) => {
+      if (this.state === 'playing') e.preventDefault();
+    });
 
     this.canvas.addEventListener('mousedown', (e) => {
-      if (this.state !== 'playing') return;
+      if (this.state !== 'playing' || this.activeVersion !== '3d') return;
       this.sound.unlock();
       if (e.button === 0) {
         this.mouseDown = true;
         if (!this.pointerLocked && !this._isTouchDevice()) {
           this._tryRequestPointerLock();
         }
+      } else if (e.button === 2) {
+        this.mouseRightDown = true;
       }
     });
-    window.addEventListener('mouseup', () => { this.mouseDown = false; });
+    window.addEventListener('mouseup', (e) => {
+      if (!e || e.button === undefined || e.button === 0) this.mouseDown = false;
+      if (!e || e.button === undefined || e.button === 2) this.mouseRightDown = false;
+    });
 
     window.addEventListener('mousemove', (e) => {
-      if (this.state !== 'playing' || this._isTouchDevice()) return;
+      this.mouseClient.x = e.clientX;
+      this.mouseClient.y = e.clientY;
+      if (this.state !== 'playing' || this.activeVersion !== '3d' || this._isTouchDevice()) return;
       if (this.pointerLocked) {
-        this._applyLookDelta(e.movementX || 0, e.movementY || 0);
+        this._applyLookDelta((e.movementX || 0) * 1.25, (e.movementY || 0) * 1.25, 0.0032);
       } else {
-        // Graceful mouse-follow aim fallback when pointer lock is unavailable/blocked!
+        // Graceful mouse-follow & drag-aim fallback when pointer lock is unavailable/blocked (Mac/iPad/Safari)
         if (this.lastMouse.x !== null) {
-          const dx = clamp(e.clientX - this.lastMouse.x, -90, 90);
-          const dy = clamp(e.clientY - this.lastMouse.y, -90, 90);
-          this._applyLookDelta(dx * 1.15, dy * 1.15);
+          const dx = clamp(e.clientX - this.lastMouse.x, -140, 140);
+          const dy = clamp(e.clientY - this.lastMouse.y, -140, 140);
+          const mult = (this.mouseDown || this.mouseRightDown) ? 1.75 : 1.35;
+          this._applyLookDelta(dx * mult, dy * mult, 0.0032);
         }
         this.lastMouse.x = e.clientX;
         this.lastMouse.y = e.clientY;
@@ -938,13 +1575,14 @@ class TralychShooterGame {
           }
         }
       };
-      joyZone.addEventListener('touchend', endJoy);
-      joyZone.addEventListener('touchcancel', endJoy);
+      joyZone.addEventListener('touchend', endJoy, { passive: false });
+      joyZone.addEventListener('touchcancel', endJoy, { passive: false });
     }
 
-    // Drag anywhere on canvas (especially right half) to aim on mobile
+    // C1 FIX: Drag anywhere on 3D canvas with { passive: false } + e.preventDefault() so iOS Safari NEVER scrolls/rubber-bands!
     this.canvas.addEventListener('touchstart', (e) => {
-      if (this.state !== 'playing') return;
+      if (this.state !== 'playing' || this.activeVersion !== '3d') return;
+      e.preventDefault();
       this.sound.unlock();
       if (this._isTouchDevice()) {
         document.getElementById('touch-controls')?.classList.add('active');
@@ -956,40 +1594,97 @@ class TralychShooterGame {
           break;
         }
       }
-    }, { passive: true });
+    }, { passive: false });
 
     this.canvas.addEventListener('touchmove', (e) => {
-      if (this.state !== 'playing') return;
+      if (this.state !== 'playing' || this.activeVersion !== '3d') return;
+      e.preventDefault();
       for (const touch of e.changedTouches) {
         if (touch.identifier === this.touchLookId) {
           const dx = touch.clientX - this.touchLookLast.x;
           const dy = touch.clientY - this.touchLookLast.y;
           this.touchLookLast = { x: touch.clientX, y: touch.clientY };
-          this._applyLookDelta(dx * 1.9, dy * 1.9);
+          // Responsive touch look with vertical boost so dragging up smoothly reaches +83° (+1.45 rad)
+          this._applyLookDelta(dx * 3.0, dy * 3.35, 0.0028);
           break;
         }
       }
-    }, { passive: true });
+    }, { passive: false });
 
     const endLook = (e) => {
+      if (this.state === 'playing') e.preventDefault();
       for (const touch of e.changedTouches) {
         if (touch.identifier === this.touchLookId) this.touchLookId = null;
       }
     };
-    this.canvas.addEventListener('touchend', endLook);
-    this.canvas.addEventListener('touchcancel', endLook);
+    this.canvas.addEventListener('touchend', endLook, { passive: false });
+    this.canvas.addEventListener('touchcancel', endLook, { passive: false });
 
+    // C1 FIX: Drag-to-aim on the FIRE button too (drag thumb up/sideways while firing!)
     const fireBtn = document.getElementById('touch-btn-fire');
     if (fireBtn) {
       fireBtn.addEventListener('touchstart', (e) => {
         e.preventDefault();
+        e.stopPropagation();
         this.sound.unlock();
+        const touch = e.changedTouches[0];
         this.touchFire = true;
-        this._fireWeapon();
+        if (this.activeVersion === '2d') {
+          this.retro2d.touchFire = true;
+          if (touch) {
+            this.retro2d.touchFireAim = {
+              active: true, id: touch.identifier,
+              startX: touch.clientX, startY: touch.clientY,
+              dx: 0, dy: 0, dragged: false
+            };
+          }
+          this.retro2d.fireWeapon();
+        } else {
+          if (touch) {
+            this.touchFireAim = {
+              active: true, id: touch.identifier,
+              lastX: touch.clientX, lastY: touch.clientY,
+              totalDx: 0, totalDy: 0
+            };
+          }
+          this._fireWeapon();
+        }
       }, { passive: false });
-      const stopFire = (e) => { e.preventDefault(); this.touchFire = false; };
-      fireBtn.addEventListener('touchend', stopFire);
-      fireBtn.addEventListener('touchcancel', stopFire);
+
+      fireBtn.addEventListener('touchmove', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        for (const touch of e.changedTouches) {
+          if (this.activeVersion === '2d' && this.retro2d.touchFireAim.active && touch.identifier === this.retro2d.touchFireAim.id) {
+            const dx = touch.clientX - this.retro2d.touchFireAim.startX;
+            const dy = touch.clientY - this.retro2d.touchFireAim.startY;
+            this.retro2d.touchFireAim.dx = dx;
+            this.retro2d.touchFireAim.dy = dy;
+            if (Math.hypot(dx, dy) > 8) {
+              this.retro2d.touchFireAim.dragged = true;
+              this.retro2d.aimOverride = null;
+            }
+          } else if (this.activeVersion === '3d' && this.touchFireAim.active && touch.identifier === this.touchFireAim.id) {
+            const dx = touch.clientX - this.touchFireAim.lastX;
+            const dy = touch.clientY - this.touchFireAim.lastY;
+            this.touchFireAim.lastX = touch.clientX;
+            this.touchFireAim.lastY = touch.clientY;
+            this._applyLookDelta(dx * 3.2, dy * 3.6, 0.0028);
+          }
+        }
+      }, { passive: false });
+
+      const stopFire = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        this.touchFire = false;
+        this.touchFireAim.active = false;
+        this.retro2d.touchFire = false;
+        this.retro2d.touchFireAim.active = false;
+        this.retro2d.touchFireAim.dragged = false;
+      };
+      fireBtn.addEventListener('touchend', stopFire, { passive: false });
+      fireBtn.addEventListener('touchcancel', stopFire, { passive: false });
     }
 
     document.getElementById('touch-btn-wpn')?.addEventListener('click', (e) => {
@@ -998,7 +1693,8 @@ class TralychShooterGame {
     });
     document.getElementById('touch-btn-reload')?.addEventListener('click', (e) => {
       e.preventDefault();
-      this._startReload();
+      if (this.activeVersion === '2d') this.retro2d._startReload();
+      else this._startReload();
     });
     document.getElementById('touch-btn-escort')?.addEventListener('click', (e) => {
       e.preventDefault();
@@ -1016,9 +1712,14 @@ class TralychShooterGame {
     const dist = Math.hypot(dx, dy);
     if (dist > maxR) { dx = (dx / dist) * maxR; dy = (dy / dist) * maxR; }
     knob.style.transform = `translate(${dx.toFixed(1)}px, ${dy.toFixed(1)}px)`;
-    this.touchMove.x = clamp(dx / maxR, -1, 1);
-    this.touchMove.y = clamp(dy / maxR, -1, 1);
+    const jx = clamp(dx / maxR, -1, 1);
+    const jy = clamp(dy / maxR, -1, 1);
+    this.touchMove.x = jx;
+    this.touchMove.y = jy;
     this.touchMove.active = true;
+    this.retro2d.touchMove.x = jx;
+    this.retro2d.touchMove.y = jy;
+    this.retro2d.touchMove.active = true;
   }
 
   _isTouchDevice() {
@@ -1027,30 +1728,38 @@ class TralychShooterGame {
 
   _tryRequestPointerLock() {
     try {
-      if (this.canvas.requestPointerLock) {
+      if (this.canvas && this.canvas.requestPointerLock) {
         const p = this.canvas.requestPointerLock();
         if (p && typeof p.catch === 'function') p.catch(() => {});
       }
     } catch (_) {}
   }
 
-  _applyLookDelta(dx, dy) {
-    const sens = 0.0024;
+  _applyLookDelta(dx, dy, sens = 0.0030) {
     this.player.yaw -= dx * sens;
-    this.player.pitch = clamp(this.player.pitch - dy * sens, -0.85, 0.72);
+    this.player.pitch = clamp(this.player.pitch - dy * sens, CONFIG.maxPitchDown, CONFIG.maxPitchUp);
   }
 
   _onKeyDown(e) {
     if (document.activeElement && ['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName)) return;
     this.keys.add(e.code);
+    if (this.activeVersion === '2d' && this.state === 'playing') {
+      this.retro2d.keys.add(e.code);
+      if (['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.code)) e.preventDefault();
+    }
     if (e.code === 'Digit1') this.setWeapon(1);
     else if (e.code === 'Digit2') this.setWeapon(2);
     else if (e.code === 'KeyQ' && this.state === 'playing') this.setWeapon(this.weaponId === 1 ? 2 : 1);
-    else if (e.code === 'KeyR' && this.state === 'playing') this._startReload();
-    else if (e.code === 'KeyE' && this.state === 'playing') this.triggerEscortStrike();
-    else if (e.code === 'KeyM') this._toggleMute();
+    else if (e.code === 'KeyR' && this.state === 'playing') {
+      if (this.activeVersion === '2d') this.retro2d._startReload();
+      else this._startReload();
+    } else if ((e.code === 'KeyE' || (e.code === 'KeyK' && this.activeVersion === '2d')) && this.state === 'playing') {
+      this.triggerEscortStrike();
+    } else if (e.code === 'KeyC' && (this.state === 'playing' || this.state === 'paused')) {
+      this.toggleRetroCRT();
+    } else if (e.code === 'KeyM') this._toggleMute();
     else if ((e.code === 'KeyP' || e.code === 'Escape') && (this.state === 'playing' || this.state === 'paused')) {
-      if (e.code === 'KeyP' || this.pointerLocked) {
+      if (e.code === 'KeyP' || this.pointerLocked || this.activeVersion === '2d') {
         this.togglePause();
       }
     }
@@ -1059,24 +1768,85 @@ class TralychShooterGame {
   _setLanguage(lang) {
     setLang(lang);
     this.lang = lang;
+    this.retro2d.lang = lang;
     this._applyLanguage();
+  }
+
+  setSelectedVersion(ver) {
+    const clean = ver === '2d' ? '2d' : '3d';
+    this.selectedVersion = clean;
+    if (clean === '2d') {
+      document.getElementById('webgl-fallback')?.classList.remove('show');
+    }
+    this._updateVersionSelectorUI();
+  }
+
+  _syncCrtVisibility() {
+    // Strictly ONE CRT toggle per viewport, and ONLY in 2D Retro mode (3D WebGL never shows a CRT button!)
+    const is2d = this.activeVersion === '2d' || this.selectedVersion === '2d';
+    const isTouch = this._isTouchDevice();
+    const hudCrt = document.getElementById('hud-btn-crt');
+    const touchCrt = document.getElementById('touch-btn-crt');
+    if (hudCrt) hudCrt.classList.toggle('hidden', !(is2d && !isTouch));
+    if (touchCrt) touchCrt.classList.toggle('hidden', !(is2d && isTouch));
+  }
+
+  toggleRetroCRT() {
+    const on = this.retro2d.toggleCRT();
+    this.showToast(on ? `${t('crtOn')}` : `${t('crtOff')}`);
+    this._syncCrtVisibility();
+    return on;
+  }
+
+  _updateVersionSelectorUI() {
+    const is2d = this.selectedVersion === '2d';
+    const btn3d = document.getElementById('btn-mode-3d');
+    const btn2d = document.getElementById('btn-mode-2d');
+    const setTxt = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+
+    if (btn3d) {
+      btn3d.classList.toggle('active', !is2d);
+      btn3d.setAttribute('aria-pressed', String(!is2d));
+    }
+    if (btn2d) {
+      btn2d.classList.toggle('active', is2d);
+      btn2d.setAttribute('aria-pressed', String(is2d));
+    }
+
+    setTxt('lbl-mode-select-title', t('modeSelectTitle'));
+    setTxt('lbl-mode-3d-title', t('mode3dTitle'));
+    setTxt('lbl-mode-3d-sub', t('mode3dSub'));
+    setTxt('lbl-mode-2d-title', t('mode2dTitle'));
+    setTxt('lbl-mode-2d-sub', t('mode2dSub'));
+
+    setTxt('lbl-game-subtitle', is2d ? t('gameSubtitle2d') : t('gameSubtitle'));
+    setTxt('lbl-game-desc', is2d ? t('gameDesc2d') : t('gameDesc'));
+    setTxt('lbl-solo-title', is2d ? t('soloCardTitle2d') : t('soloCardTitle'));
+    setTxt('lbl-solo-desc', is2d ? t('soloCardDesc2d') : t('soloCardDesc'));
+    setTxt('btn-play-solo', is2d ? t('playSolo2d') : t('playSolo'));
+    setTxt('solo-card-index', is2d ? '2D' : '01');
+
+    const onlineCard = document.getElementById('online-mode-card');
+    if (onlineCard) onlineCard.classList.toggle('dim-hint', is2d);
+    this.retro2d._syncCrtButtons();
   }
 
   _applyLanguage() {
     document.documentElement.lang = this.lang;
+    this.retro2d.lang = this.lang;
     const setTxt = (id, val) => { const el = document.getElementById(id); if (el) el.textContent = val; };
 
     setTxt('lbl-brand-sub', t('brandSub'));
     setTxt('lbl-brand-banner', this.lang === 'ru' ? 'СИЛА, КОТОРАЯ ПЕРЕВОЗИТ · МАРШРУТ РФ' : 'STRENGTH THAT HAULS · ROUTE RF');
-    setTxt('lbl-game-subtitle', t('gameSubtitle'));
-    setTxt('lbl-game-desc', t('gameDesc'));
+    setTxt('lbl-game-subtitle', this.selectedVersion === '2d' ? t('gameSubtitle2d') : t('gameSubtitle'));
+    setTxt('lbl-game-desc', this.selectedVersion === '2d' ? t('gameDesc2d') : t('gameDesc'));
     setTxt('spec-cap-lbl', this.lang === 'ru' ? 'ПРЕДЕЛ ГРУЗА' : 'MAX CARGO');
     setTxt('spec-route-lbl', this.lang === 'ru' ? 'ТРАССА · КАРЬЕР' : 'ROUTE · QUARRY');
     setTxt('spec-edi-lbl', this.lang === 'ru' ? 'ДОСТАВКА В ОБЪЕКТ' : 'SITE DELIVERY');
     setTxt('lbl-callsign', t('callsign'));
-    setTxt('lbl-solo-title', t('soloCardTitle'));
-    setTxt('lbl-solo-desc', t('soloCardDesc'));
-    setTxt('btn-play-solo', t('playSolo'));
+    setTxt('lbl-solo-title', this.selectedVersion === '2d' ? t('soloCardTitle2d') : t('soloCardTitle'));
+    setTxt('lbl-solo-desc', this.selectedVersion === '2d' ? t('soloCardDesc2d') : t('soloCardDesc'));
+    setTxt('btn-play-solo', this.selectedVersion === '2d' ? t('playSolo2d') : t('playSolo'));
     setTxt('lbl-online-title', t('onlineCardTitle'));
     setTxt('lbl-online-desc', t('onlineCardDesc'));
     setTxt('btn-create-room', t('createRoom'));
@@ -1165,14 +1935,21 @@ class TralychShooterGame {
     setTxt('pause-btn-lang', nextLbl);
     setTxt('go-btn-lang', nextLbl);
 
-    // Retranslate dynamic secondary UI (S2): mute buttons, online HUD badge, HUD overdrive/sector, Game Over header/reason/rank, open leaderboard
+    // Retranslate dynamic secondary UI (S2 + C3): version selector, mode badges, CRT buttons, mute, online HUD badge, Game Over, open leaderboard
+    this._updateVersionSelectorUI();
+    this._updateModeBadges();
+    this.retro2d._syncCrtButtons();
     this._updateMuteButtons();
     this._updateBackendChip();
-    this._updateEscortHud();
-    this._updateWeaponHud();
     this._updateOnlineHudBadge();
     this._updateRoomStatusText();
-    this._updateHud();
+    if (this.activeVersion === '2d' && this.retro2d && this.retro2d.active) {
+      this.retro2d._emitHud();
+    } else {
+      this._updateEscortHud();
+      this._updateWeaponHud();
+      this._updateHud();
+    }
     if (this.overdriveTimer > 0) {
       setTxt('hud-overdrive-pill', `${t('hudOverdriveActive')} · ${Math.ceil(this.overdriveTimer)}s`);
     }
@@ -1320,14 +2097,17 @@ class TralychShooterGame {
 
   _createRemoteAvatarMesh(callsign) {
     const grp = new THREE.Group();
-    // Crimson & cyan Тралыч escort operator silhouette
-    const torso = this._box(0.85, 1.15, 0.55, this.M.red, 0, 1.25, 0, false);
-    const visor = this._box(0.74, 0.34, 0.58, this.M.cyanGlow, 0, 2.22, 0, false);
-    const legsL = this._box(0.3, 0.85, 0.32, this.M.steelDark, -0.24, 0.42, 0, false);
-    const legsR = this._box(0.3, 0.85, 0.32, this.M.steelDark, 0.24, 0.42, 0, false);
-    const gun = this._box(0.18, 0.2, 1.05, this.M.cyanGlow, 0.42, 1.42, -0.55, false);
+    // Smooth rounded crimson & cyan Тралыч escort operator silhouette (C2)
+    const torso = this._capsule(0.42, 0.58, this.M.red, 4, 10);
+    torso.position.set(0, 1.32, 0);
+    const helmet = this._sphere(0.4, this.M.steelDark, 12, 8);
+    helmet.position.set(0, 2.22, 0);
+    const visor = this._rbox(0.72, 0.28, 0.56, this.M.cyanGlow, 0, 2.24, 0.06, 0.1, false, 1);
+    const legL = this._capsule(0.16, 0.56, this.M.steelDark, 3, 8); legL.position.set(-0.24, 0.5, 0);
+    const legR = this._capsule(0.16, 0.56, this.M.steelDark, 3, 8); legR.position.set(0.24, 0.5, 0);
+    const gun = this._rbox(0.18, 0.2, 1.08, this.M.cyanGlow, 0.42, 1.42, -0.54, 0.05, false, 1);
     const ring = new THREE.Mesh(
-      new THREE.RingGeometry(0.75, 1.05, 20),
+      new THREE.RingGeometry(0.75, 1.05, 18),
       new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.85, side: THREE.DoubleSide })
     );
     ring.rotation.x = -Math.PI / 2;
@@ -1335,7 +2115,7 @@ class TralychShooterGame {
     const tag = makeLabelSprite(callsign, '#38bdf8');
     tag.scale.set(2.6, 0.65, 1);
     tag.position.set(0, 3.05, 0);
-    grp.add(torso, visor, legsL, legsR, gun, ring, tag);
+    grp.add(torso, helmet, visor, legL, legR, gun, ring, tag);
     grp.position.set(2.2, 0, 8.5);
     return { mesh: grp, targetX: 2.2, targetY: 0, targetZ: 8.5, targetYaw: 0, lastUpdate: performance.now() };
   }
@@ -1371,7 +2151,11 @@ class TralychShooterGame {
       cont.innerHTML = `<div class="lb-empty">${t('lbEmpty')}</div>`;
       return;
     }
-    const rows = data.entries.map((e, idx) => `
+    const rows = data.entries.map((e, idx) => {
+      const verTag = e.version === '2d'
+        ? `<span style="color:#fde68a;font-weight:700;">2D</span> · ${e.mode === 'online' ? 'ONLINE' : 'SOLO'}`
+        : `<span style="color:#bae6fd;font-weight:700;">3D</span> · ${e.mode === 'online' ? 'ONLINE' : 'SOLO'}`;
+      return `
       <tr>
         <td>${idx + 1}</td>
         <td>${this._esc(e.name)}</td>
@@ -1379,9 +2163,10 @@ class TralychShooterGame {
         <td>${Number(e.wave || 1)}</td>
         <td>${Number(e.kills || 0)}</td>
         <td>${Number(e.cargoPct ?? 100)}%</td>
-        <td>${e.mode === 'online' ? 'ONLINE' : 'SOLO'}</td>
+        <td>${verTag}</td>
       </tr>
-    `).join('');
+    `;
+    }).join('');
     cont.innerHTML = `
       <table class="lb-table">
         <thead>
@@ -1411,13 +2196,18 @@ class TralychShooterGame {
     }
     const name = this._saveCallsign(document.getElementById('go-callsign')?.value || this.callsign);
     this.net.callsign = name;
+    const is2d = this.activeVersion === '2d';
+    const cargoPct = is2d
+      ? Math.round((this.retro2d.cargo.hp / this.retro2d.cargo.maxHp) * 100)
+      : Math.round((this.cargo.hp / this.cargo.maxHp) * 100);
     const res = await this.net.submitScore({
       name,
       score: this.score,
       wave: this.wave,
       kills: this.kills,
-      cargoPct: Math.round((this.cargo.hp / this.cargo.maxHp) * 100),
-      mode: this.runMode,
+      cargoPct,
+      mode: is2d ? 'solo' : this.runMode,
+      version: is2d ? '2d' : '3d',
       lang: this.lang
     });
     if (res.saved) {
@@ -1427,15 +2217,73 @@ class TralychShooterGame {
   }
 
   // ==================== GAME LIFECYCLE ====================
-  startGame(mode = 'solo') {
-    if (!this.webglReady) return;
+  startGame(mode = 'solo', version = null) {
+    const targetVer = version === '2d' ? '2d' : (version === '3d' ? '3d' : (mode === 'online' ? '3d' : this.selectedVersion));
     this.sound.unlock();
-    this.runMode = mode === 'online' && this.net.roomCode ? 'online' : 'solo';
+    this.runMode = mode === 'online' && this.net.roomCode && targetVer === '3d' ? 'online' : 'solo';
     this.scoreSubmitted = false;
     this.lastEndOutcome = null;
     this.victoryTimer = 0;
 
-    // Clean existing entities
+    if (document.pointerLockElement) document.exitPointerLock();
+
+    document.getElementById('menu-screen')?.classList.add('hidden');
+    document.getElementById('pause-overlay')?.classList.add('hidden');
+    document.getElementById('gameover-overlay')?.classList.add('hidden');
+    document.getElementById('hud')?.classList.remove('hidden');
+    document.getElementById('hud-online-badge').style.display = 'none';
+    document.getElementById('kill-feed')?.replaceChildren();
+    for (const pop of this.popups) pop.el.remove();
+    this.popups = [];
+
+    if (targetVer === '2d') {
+      // Launch Old-School 2D Retro Arcade (C3) — fully reset shared state & clear any leftover 3D entities
+      if (this.webglReady) this._clearEntities();
+      this.score = 0;
+      this.kills = 0;
+      this.combo = 0;
+      this.comboTimer = 0;
+      this.wave = 1;
+      this.weaponId = 1;
+      this.ammo = { 1: 30, 2: 8 };
+      this.reloading = false;
+      this.escortTimer = 0;
+      this.overdriveTimer = 0;
+      this.damageFlash = 0;
+      this.shakeAmount = 0;
+      this.fireTimer = 0;
+      this.scoreSubmitted = false;
+      this.lastEndOutcome = null;
+
+      this.activeVersion = '2d';
+      document.getElementById('webgl-fallback')?.classList.remove('show');
+      this.canvas.classList.add('hidden');
+      this.retroCanvas.classList.remove('hidden');
+      document.getElementById('crosshair')?.classList.add('hidden');
+      document.getElementById('lock-hint')?.classList.add('hidden');
+      document.getElementById('hud-overdrive-pill')?.classList.remove('active');
+      this._syncCrtVisibility();
+      document.getElementById('touch-controls')?.classList.toggle('active', this._isTouchDevice());
+
+      this.state = 'playing';
+      this.retro2d.startRun(this.lang);
+      this._updateModeBadges();
+      return;
+    }
+
+    // Launch 3D WebGL Convoy Shooter (default & Online Rooms)
+    if (!this.webglReady) {
+      document.getElementById('menu-screen')?.classList.remove('hidden');
+      return;
+    }
+    this.activeVersion = '3d';
+    this.retro2d.stopAndHide();
+    this.retroCanvas.classList.add('hidden');
+    this.canvas.classList.remove('hidden');
+    document.getElementById('hud-btn-crt')?.classList.add('hidden');
+    document.getElementById('touch-btn-crt')?.classList.add('hidden');
+    document.getElementById('hud-overdrive-pill')?.classList.remove('active');
+
     this._clearEntities();
 
     this.player.x = -0.4;
@@ -1467,18 +2315,14 @@ class TralychShooterGame {
     this.totalRunSeconds = 0;
     this.damageFlash = 0;
     this.shakeAmount = 0;
-
     this.state = 'playing';
-    document.getElementById('menu-screen')?.classList.add('hidden');
-    document.getElementById('pause-overlay')?.classList.add('hidden');
-    document.getElementById('gameover-overlay')?.classList.add('hidden');
-    document.getElementById('hud')?.classList.remove('hidden');
     document.getElementById('crosshair')?.classList.remove('hidden');
     document.getElementById('lock-hint')?.classList.toggle('hidden', this._isTouchDevice() || this.hasLockedOnce);
     document.getElementById('touch-controls')?.classList.toggle('active', this._isTouchDevice());
 
     this.weaponRig.visible = true;
     this._startWave(1);
+    this._updateModeBadges();
     this._updateHud();
     this._updateOnlineHudBadge();
     if (!this._isTouchDevice()) this._tryRequestPointerLock();
@@ -1489,6 +2333,8 @@ class TralychShooterGame {
       this.state = 'paused';
       this.mouseDown = false;
       this.touchFire = false;
+      this.retro2d.keys.clear();
+      if (this.activeVersion === '2d') this.retro2d.pause();
       if (document.pointerLockElement) document.exitPointerLock();
       document.getElementById('pause-overlay')?.classList.remove('hidden');
     } else if (this.state === 'paused') {
@@ -1500,17 +2346,31 @@ class TralychShooterGame {
     if (this.state !== 'paused') return;
     this.state = 'playing';
     document.getElementById('pause-overlay')?.classList.add('hidden');
-    if (!this._isTouchDevice()) this._tryRequestPointerLock();
+    if (this.activeVersion === '2d') {
+      this.retro2d.resume();
+    } else if (!this._isTouchDevice()) {
+      this._tryRequestPointerLock();
+    }
   }
 
   quitToMenu() {
     this.state = 'menu';
     this.mouseDown = false;
+    this.mouseRightDown = false;
     this.touchFire = false;
+    this.touchFireAim.active = false;
+    this.retro2d.keys.clear();
     if (document.pointerLockElement) document.exitPointerLock();
-    this._clearEntities();
-    this.weaponRig.visible = false;
-    if (this.cargoRing) this.cargoRing.visible = false;
+
+    this.retro2d.stopAndHide();
+    this.retroCanvas.classList.add('hidden');
+    this.canvas.classList.remove('hidden');
+
+    if (this.webglReady) {
+      this._clearEntities();
+      if (this.weaponRig) this.weaponRig.visible = false;
+      if (this.cargoRing) this.cargoRing.visible = false;
+    }
     document.getElementById('hud')?.classList.add('hidden');
     document.getElementById('crosshair')?.classList.add('hidden');
     document.getElementById('pause-overlay')?.classList.add('hidden');
@@ -1518,7 +2378,14 @@ class TralychShooterGame {
     document.getElementById('touch-controls')?.classList.remove('active');
     document.getElementById('wave-banner')?.classList.remove('show');
     document.getElementById('lock-hint')?.classList.add('hidden');
+    document.getElementById('hud-btn-crt')?.classList.add('hidden');
+    document.getElementById('touch-btn-crt')?.classList.add('hidden');
+    document.getElementById('hud-overdrive-pill')?.classList.remove('active');
+    const df = document.getElementById('damage-flash');
+    if (df) df.style.opacity = '0';
     document.getElementById('menu-screen')?.classList.remove('hidden');
+    this._syncCrtVisibility();
+    this._updateVersionSelectorUI();
   }
 
   _clearEntities() {
@@ -1600,38 +2467,51 @@ class TralychShooterGame {
     let scoreVal = 120;
 
     if (type === 'buggy') {
-      // Fast Hijack Raider Buggy
-      grp.add(this._box(2.1, 0.85, 3.2, this.M.enemyArmor, 0, 0.95, 0));
-      grp.add(this._box(1.65, 0.55, 1.4, this.M.redDark, 0, 1.55, 0.25));
-      const ram = this._box(2.25, 0.38, 0.4, this.M.redHi, 0, 0.72, 1.62, false);
-      const cabLight = this._box(1.5, 0.28, 0.25, this.M.enemyCore, 0, 1.05, 1.64, false);
+      // Fast Hijack Raider Buggy — sleek smooth rounded body, cockpit, bull-bar & tires
+      grp.add(this._rbox(2.15, 0.88, 3.25, this.M.enemyArmor, 0, 0.96, 0, 0.28, false, 2));
+      grp.add(this._rbox(1.7, 0.62, 1.48, this.M.redDark, 0, 1.56, 0.22, 0.24, false, 1));
+      const ram = this._rbox(2.28, 0.4, 0.42, this.M.redHi, 0, 0.74, 1.62, 0.14, false, 1);
+      const cabLight = this._rbox(1.52, 0.3, 0.26, this.M.enemyCore, 0, 1.05, 1.66, 0.1, false, 1);
       grp.add(ram, cabLight);
-      const wfl = this._cyl(0.52, 0.42, this.M.tire, 10); wfl.rotation.z = Math.PI / 2; wfl.position.set(-1.18, 0.52, 1.0);
-      const wfr = this._cyl(0.52, 0.42, this.M.tire, 10); wfr.rotation.z = Math.PI / 2; wfr.position.set(1.18, 0.52, 1.0);
-      const wrl = this._cyl(0.55, 0.46, this.M.tire, 10); wrl.rotation.z = Math.PI / 2; wrl.position.set(-1.18, 0.55, -1.05);
-      const wrr = this._cyl(0.55, 0.46, this.M.tire, 10); wrr.rotation.z = Math.PI / 2; wrr.position.set(1.18, 0.55, -1.05);
-      grp.add(wfl, wfr, wrl, wrr);
-      // Turret gun
-      grp.add(this._box(0.4, 0.35, 1.3, this.M.steel, 0, 1.92, 0.5));
+      const wheelGeo = this._getCachedGeo('buggy_wheel_f', () => new THREE.CylinderGeometry(0.54, 0.54, 0.44, 14));
+      const wheelRGeo = this._getCachedGeo('buggy_wheel_r', () => new THREE.CylinderGeometry(0.56, 0.56, 0.46, 14));
+      for (const [wg, wx, wy, wz] of [[wheelGeo, -1.2, 0.54, 1.02], [wheelGeo, 1.2, 0.54, 1.02], [wheelRGeo, -1.2, 0.56, -1.06], [wheelRGeo, 1.2, 0.56, -1.06]]) {
+        const wm = new THREE.Mesh(wg, this.M.tire);
+        wm.rotation.z = Math.PI / 2;
+        wm.position.set(wx, wy, wz);
+        grp.add(wm);
+      }
+      const barrel = this._cyl(0.14, 1.35, this.M.steel, 12); barrel.rotation.x = Math.PI / 2; barrel.position.set(0, 1.92, 0.56);
+      const turretDome = this._sphere(0.32, this.M.steelDark, 12, 8); turretDome.position.set(0, 1.78, 0.1);
+      grp.add(barrel, turretDome);
       hp = 75 + this.wave * 14;
       speed = 5.2 + this.wave * 0.35;
       cargoDps = 3.3 + this.wave * 0.85;
       playerDmg = 7.0 + this.wave * 1.2;
       fireRate = 2.6;
       scoreVal = 120;
-      radius = 1.45;
+      radius = 1.55;
     } else if (type === 'drone') {
-      // Hovering Industrial Assault Drone
-      const body = new THREE.Mesh(new THREE.OctahedronGeometry(0.92, 0), this.M.enemyArmor);
-      const eye = new THREE.Mesh(new THREE.SphereGeometry(0.42, 10, 10), this.M.enemyCore);
-      eye.position.set(0, 0, 0.65);
-      grp.add(body, eye);
+      // Hovering Industrial Assault Drone — sleek smooth spherical chassis, glowing optic eye & ducted rotors
+      const body = this._sphere(0.92, this.M.enemyArmor, 16, 12);
+      body.scale.set(1.08, 0.86, 1.08);
+      const collar = this._torus(0.88, 0.1, this.M.redHi, 6, 16);
+      collar.rotation.x = Math.PI / 2;
+      const eye = this._sphere(0.42, this.M.enemyCore, 14, 10);
+      eye.position.set(0, 0, 0.72);
+      grp.add(body, collar, eye);
       const rotors = [];
-      for (const [rx, rz] of [[-1.1, -1.1], [1.1, -1.1], [-1.1, 1.1], [1.1, 1.1]]) {
-        const arm = this._box(0.32, 0.18, 0.32, this.M.steel, rx * 0.72, 0.12, rz * 0.72);
-        const ring = this._cyl(0.42, 0.14, this.M.enemyOrange, 10);
+      for (const [rx, rz] of [[-1.18, -1.18], [1.18, -1.18], [-1.18, 1.18], [1.18, 1.18]]) {
+        const arm = this._capsule(0.1, 0.9, this.M.steel, 3, 8);
+        arm.rotation.z = Math.PI / 2;
+        arm.rotation.y = Math.atan2(rz, rx);
+        arm.position.set(rx * 0.68, 0.1, rz * 0.68);
+        const ring = this._torus(0.44, 0.09, this.M.enemyOrange, 5, 12);
+        ring.rotation.x = Math.PI / 2;
         ring.position.set(rx, 0.25, rz);
-        grp.add(arm, ring);
+        const hub = this._sphere(0.18, this.M.steelDark, 8, 6);
+        hub.position.set(rx, 0.25, rz);
+        grp.add(arm, ring, hub);
         rotors.push(ring);
       }
       grp.userData.rotors = rotors;
@@ -1641,49 +2521,50 @@ class TralychShooterGame {
       playerDmg = 6.5 + this.wave * 1.1;
       fireRate = 2.2;
       scoreVal = 160;
-      radius = 1.25;
+      radius = 1.42;
     } else {
-      // Heavy Armored Rogue Walker Bot
-      const legL = this._box(0.62, 1.55, 0.72, this.M.steelDark, -0.95, 0.78, 0);
-      const legR = this._box(0.62, 1.55, 0.72, this.M.steelDark, 0.95, 0.78, 0);
-      const torso = this._box(2.55, 2.25, 1.75, this.M.enemyArmor, 0, 2.68, 0);
-      const core = new THREE.Mesh(new THREE.OctahedronGeometry(0.68, 0), this.M.enemyCore);
-      core.position.set(0, 2.75, 0.92);
-      const cannonL = this._box(0.55, 0.55, 2.2, this.M.steel, -1.58, 3.22, 0.55);
-      const cannonR = this._box(0.55, 0.55, 2.2, this.M.steel, 1.58, 3.22, 0.55);
-      const beacon = this._box(0.5, 0.42, 0.5, this.M.enemyOrange, 0, 4.05, 0, false);
-      grp.add(legL, legR, torso, core, cannonL, cannonR, beacon);
+      // Heavy Armored Rogue Walker Bot — smooth beveled armor plates, spherical reactor core & twin cannons
+      const legL = this._capsule(0.38, 0.95, this.M.steelDark, 4, 10); legL.position.set(-0.98, 0.82, 0);
+      const legR = this._capsule(0.38, 0.95, this.M.steelDark, 4, 10); legR.position.set(0.98, 0.82, 0);
+      const torso = this._rbox(2.62, 2.28, 1.82, this.M.enemyArmor, 0, 2.68, 0, 0.42, false, 2);
+      const shoulderL = this._sphere(0.64, this.M.steelDark, 12, 8); shoulderL.position.set(-1.42, 3.2, 0);
+      const shoulderR = this._sphere(0.64, this.M.steelDark, 12, 8); shoulderR.position.set(1.42, 3.2, 0);
+      const coreRing = this._torus(0.66, 0.11, this.M.steel, 6, 14); coreRing.position.set(0, 2.75, 0.94);
+      const core = this._sphere(0.54, this.M.enemyCore, 14, 10); core.position.set(0, 2.75, 0.96);
+      const cannonL = this._capsule(0.24, 1.8, this.M.steel, 4, 10); cannonL.rotation.x = Math.PI / 2; cannonL.position.set(-1.62, 3.16, 0.72);
+      const cannonR = this._capsule(0.24, 1.8, this.M.steel, 4, 10); cannonR.rotation.x = Math.PI / 2; cannonR.position.set(1.62, 3.16, 0.72);
+      const beacon = this._sphere(0.34, this.M.enemyOrange, 10, 8); beacon.position.set(0, 4.02, 0);
+      grp.add(legL, legR, torso, shoulderL, shoulderR, coreRing, core, cannonL, cannonR, beacon);
       hp = 260 + this.wave * 45;
       speed = 2.9 + this.wave * 0.16;
       cargoDps = 7.5 + this.wave * 1.4;
       playerDmg = 10.5 + this.wave * 1.15;
       fireRate = 2.85;
       scoreVal = 350;
-      radius = 2.05;
+      radius = 2.15;
     }
 
-    // Slight wave HP scaling for online co-op
     if (this.runMode === 'online' && this.roomRoster.length > 1) {
       hp = Math.round(hp * (1 + (this.roomRoster.length - 1) * 0.3));
     }
 
-    // Bright hostile glow halo & overhead chevron so enemies pop clearly in dark industrial lighting
-    const glowOrb = new THREE.Sprite(new THREE.SpriteMaterial({ map: this.glowTex, color: 0xff3b30, transparent: true, opacity: 0.78, depthWrite: false }));
-    glowOrb.scale.set(2.4, 2.4, 1);
+    // Bright hostile glow halo & smooth spherical alert beacon
+    const glowOrb = new THREE.Sprite(this._enemyGlowMat || (this._enemyGlowMat = new THREE.SpriteMaterial({ map: this.glowTex, color: 0xff3b30, transparent: true, opacity: 0.72, depthWrite: false })));
+    glowOrb.scale.set(2.2, 2.2, 1);
     glowOrb.position.set(0, type === 'heavy' ? 2.7 : (type === 'drone' ? 0.2 : 1.3), 0.4);
     grp.add(glowOrb);
-    const alertTop = new THREE.Mesh(new THREE.OctahedronGeometry(0.32, 0), this.M.enemyCore);
-    alertTop.position.set(0, type === 'heavy' ? 4.75 : (type === 'drone' ? 1.45 : 2.55), 0);
+    const alertTop = this._sphere(0.32, this.M.enemyCore, 10, 8);
+    alertTop.position.set(0, type === 'heavy' ? 4.72 : (type === 'drone' ? 1.45 : 2.55), 0);
     grp.add(alertTop);
+    this._mergeStaticMeshes(grp, false);
 
     const x = forcedX !== null ? forcedX : (Math.random() < 0.50 ? rand(-7.5, -1.5) : rand(-1.0, 9.5));
     const z = forcedZ !== null ? forcedZ : rand(-46, -34);
-    const baseY = type === 'drone' ? rand(3.1, 4.8) : 0;
+    const baseY = type === 'drone' ? rand(3.2, 5.2) : 0;
     grp.position.set(x, baseY, z);
-    grp.castShadow = true;
+    grp.castShadow = false;
     this.scene.add(grp);
 
-    // Assign clear attack role (cargo vs player): forced spawns near player attack player, near truck attack cargo
     let attackTarget;
     if (forcedX !== null && forcedZ !== null) {
       const dPlayer = Math.hypot(x - this.player.x, z - this.player.z);
@@ -1722,6 +2603,14 @@ class TralychShooterGame {
   // ==================== COMBAT, WEAPONS & ESCORT STRIKE ====================
   setWeapon(id) {
     if (id !== 1 && id !== 2) return;
+    if (this.activeVersion === '2d') {
+      if (this.retro2d.weaponId === id && this.state === 'playing') return;
+      this.retro2d.setWeapon(id);
+      this.weaponId = this.retro2d.weaponId === 2 ? 2 : 1;
+      this.retro2d._emitHud();
+      this._updateWeaponHud();
+      return;
+    }
     if (this.weaponId === id && this.state === 'playing') return;
     this.weaponId = id;
     this.reloading = false;
@@ -1744,6 +2633,87 @@ class TralychShooterGame {
     this._updateWeaponHud();
   }
 
+  _spawnCloseEnemy3D(type = 'drone', dist = 2.4, height = 4.1) {
+    const yaw = this.player.yaw;
+    const fx = -Math.sin(yaw);
+    const fz = -Math.cos(yaw);
+    const rawDist = Math.abs(Number(dist)) || 2.4;
+    const safeDist = type === 'drone' ? clamp(rawDist, 1.8, 5.2) : clamp(rawDist, 2.2, 5.5);
+    const ex = clamp(this.player.x + fx * safeDist, -CONFIG.corridorHalfWidth + 0.6, CONFIG.corridorHalfWidth - 0.6);
+    const ez = clamp(this.player.z + fz * safeDist, CONFIG.zMin + 0.8, CONFIG.zMax - 0.8);
+    this._spawnEnemy(type, ex, ez);
+    const e = this.enemies[this.enemies.length - 1];
+    if (e) {
+      e.attackTarget = 'player';
+      e.y = type === 'drone' ? clamp(Number.isFinite(Number(height)) ? Number(height) : 4.1, 1.8, 5.2) : 0;
+      e.baseY = e.y;
+      e.phase = 0;
+      if (type === 'drone') e.mesh.scale.setScalar(0.92);
+      e.mesh.position.set(e.x, e.y, e.z);
+      e.mesh.updateMatrixWorld(true);
+    }
+    return e;
+  }
+
+  _raycastEnemyCapsule(origin, dir, maxDist = 140) {
+    // C1 FIX: Multi-sphere vertical capsule raycast covering full enemy height (low ground buggy to high close drone & tall heavy walker!)
+    let hitEnemy = null;
+    let hitDist = maxDist;
+    const isTouch = this._isTouchDevice();
+    const aimAssistDot = isTouch ? 0.905 : 0.955; // generous upward close-range aim assist on touch + subtle magnetism on desktop
+
+    for (const e of this.enemies) {
+      if (e.dead) continue;
+      const centers = [];
+      if (e.type === 'drone') {
+        centers.push(new THREE.Vector3(e.x, e.y, e.z));
+        centers.push(new THREE.Vector3(e.x, e.y + 0.55, e.z));
+        centers.push(new THREE.Vector3(e.x, e.y - 0.45, e.z));
+      } else if (e.type === 'heavy') {
+        centers.push(new THREE.Vector3(e.x, e.y + 0.8, e.z));
+        centers.push(new THREE.Vector3(e.x, e.y + 2.1, e.z));
+        centers.push(new THREE.Vector3(e.x, e.y + 3.3, e.z));
+      } else {
+        centers.push(new THREE.Vector3(e.x, e.y + 0.65, e.z));
+        centers.push(new THREE.Vector3(e.x, e.y + 1.55, e.z));
+      }
+
+      // Direct swept ray vs vertical capsule spheres (supports point-blank / overhead attackers!)
+      for (const c of centers) {
+        const toE = c.clone().sub(origin);
+        const proj = toE.dot(dir);
+        if (proj < -0.25 || proj >= hitDist) continue;
+        const clampedProj = Math.max(0, proj);
+        const closest = origin.clone().addScaledVector(dir, clampedProj);
+        const perp = closest.distanceTo(c);
+        if (perp <= e.radius * 1.32) {
+          hitDist = clampedProj;
+          hitEnemy = { enemy: e, point: closest, crit: perp < e.radius * 0.48 };
+        }
+      }
+
+      // Close-range & touch magnetism assist so firing up at close attackers lands crisply without frustration!
+      if (!hitEnemy || hitEnemy.enemy === e) {
+        const midY = e.type === 'heavy' ? e.y + 2.2 : (e.type === 'buggy' ? e.y + 1.15 : e.y);
+        const mid = new THREE.Vector3(e.x, midY, e.z);
+        const toMid = mid.clone().sub(origin);
+        const dist = toMid.length();
+        if (dist > 0.05 && dist < Math.min(hitDist, 20)) {
+          const dot = toMid.clone().normalize().dot(dir);
+          const coneBoost = dist < 4.4 ? (isTouch ? 0.72 : 0.85) : aimAssistDot;
+          if (dot >= coneBoost) {
+            const proj = Math.max(0, dist * dot);
+            if (proj < hitDist) {
+              hitDist = proj;
+              hitEnemy = { enemy: e, point: mid, crit: dot > 0.992 };
+            }
+          }
+        }
+      }
+    }
+    return { hitEnemy, hitDist };
+  }
+
   _fireWeapon() {
     if (this.state !== 'playing' || this.reloading) return;
     if (this.fireTimer > 0) return;
@@ -1756,14 +2726,14 @@ class TralychShooterGame {
     const overdrive = this.overdriveTimer > 0;
     this.ammo[this.weaponId]--;
     this.fireTimer = w.fireRate * (overdrive ? 0.56 : 1);
-    this.recoil = this.weaponId === 2 ? 0.24 : (overdrive ? 0.09 : 0.075);
+    this.recoil = this.weaponId === 2 ? 0.22 : (overdrive ? 0.08 : 0.065);
     this.muzzleFlashTimer = 0.06;
-    this.shakeAmount = Math.min(0.32, this.shakeAmount + (this.weaponId === 2 ? 0.14 : 0.03));
+    this.shakeAmount = Math.min(0.28, this.shakeAmount + (this.weaponId === 2 ? 0.12 : 0.028));
 
     if (this.weaponId === 1) this.sound.playCarbine(overdrive);
     else this.sound.playSlugCannon();
 
-    // Raycast from camera center
+    // C1 FIX: Fire from camera origin with camera-aligned raycast & camera-local muzzle tracer (works cleanly looking straight UP!)
     const origin = this.camera.position.clone();
     const dir = new THREE.Vector3(0, 0, -1).applyQuaternion(this.camera.quaternion).normalize();
     if (w.spread > 0) {
@@ -1772,26 +2742,10 @@ class TralychShooterGame {
       dir.normalize();
     }
 
-    const dmg = Math.round(w.dmg * (overdrive ? 1.55 : 1));
-    let hitEnemy = null;
-    let hitDist = 140;
-
-    for (const e of this.enemies) {
-      if (e.dead) continue;
-      const center = new THREE.Vector3(e.x, e.y + (e.type === 'heavy' ? 2.2 : e.type === 'buggy' ? 1.15 : 0), e.z);
-      const toE = center.clone().sub(origin);
-      const proj = toE.dot(dir);
-      if (proj <= 0 || proj >= hitDist) continue;
-      const closest = origin.clone().addScaledVector(dir, proj);
-      const perp = closest.distanceTo(center);
-      if (perp <= e.radius * 1.18) {
-        hitDist = proj;
-        hitEnemy = { enemy: e, point: closest, crit: perp < e.radius * 0.42 };
-      }
-    }
-
+    const { hitEnemy, hitDist } = this._raycastEnemyCapsule(origin, dir, 140);
     const endPt = origin.clone().addScaledVector(dir, hitDist);
-    this._spawnTracer(origin.clone().addScaledVector(dir, 0.8).add(new THREE.Vector3(0.22, -0.15, 0)), endPt, this.weaponId === 2 ? 0xffb703 : 0xff5744);
+    const muzzleOffset = new THREE.Vector3(0.14, -0.14, -0.78).applyQuaternion(this.camera.quaternion);
+    this._spawnTracer(origin.clone().add(muzzleOffset), endPt, this.weaponId === 2 ? 0xffb703 : 0xff5744);
 
     if (this.runMode === 'online' && this.roomCode) {
       this.net.sendGameEvent({
@@ -1801,6 +2755,7 @@ class TralychShooterGame {
       });
     }
 
+    const dmg = Math.round(w.dmg * (overdrive ? 1.55 : 1));
     if (hitEnemy) {
       const isCrit = hitEnemy.crit;
       const finalDmg = Math.round(dmg * (isCrit ? 1.5 : 1));
@@ -1810,7 +2765,8 @@ class TralychShooterGame {
         this._spawnShockwave(hitEnemy.point, 0xff6b35, w.splash);
         for (const other of this.enemies) {
           if (other.dead || other === hitEnemy.enemy) continue;
-          const d = Math.hypot(other.x - hitEnemy.point.x, other.z - hitEnemy.point.z);
+          const oy = other.type === 'heavy' ? other.y + 2.0 : (other.type === 'buggy' ? other.y + 1.0 : other.y);
+          const d = Math.hypot(other.x - hitEnemy.point.x, oy - hitEnemy.point.y, other.z - hitEnemy.point.z);
           if (d <= w.splash) {
             this._damageEnemy(other, Math.round(dmg * 0.55), false, false);
           }
@@ -1825,6 +2781,14 @@ class TralychShooterGame {
 
   triggerEscortStrike() {
     if (this.state !== 'playing' || this.escortTimer > 0) return false;
+    if (this.activeVersion === '2d') {
+      const ok = this.retro2d.triggerEscortStrike();
+      this.escortTimer = this.retro2d.escortTimer;
+      this.score = this.retro2d.score;
+      this.kills = this.retro2d.kills;
+      this._updateEscortHud();
+      return ok;
+    }
     this.escortTimer = CONFIG.escortCooldown;
     this.sound.playEscortStrike();
     this.shakeAmount = 0.45;
@@ -1852,13 +2816,13 @@ class TralychShooterGame {
   }
 
   _launchEscortVisual() {
-    // Red Тралыч Escort Vehicle rocketing down the corridor + crimson shockwave beam!
+    // Smooth rounded crimson Тралыч Escort Vehicle rocketing down the corridor + smooth blast beam (C2)
     if (this.escortActiveVehicle) this.scene.remove(this.escortActiveVehicle.mesh);
     const rig = new THREE.Group();
-    rig.add(this._box(2.9, 2.0, 5.4, this.M.red, 0, 1.6, 0, false));
-    rig.add(this._box(2.5, 0.9, 2.0, this.M.glass, 0, 2.2, -1.8, false));
-    const strobeL = this._box(0.5, 0.4, 0.5, this.M.redHi, -1.0, 2.85, -0.4, false);
-    const strobeR = this._box(0.5, 0.4, 0.5, this.M.redHi, 1.0, 2.85, -0.4, false);
+    rig.add(this._rbox(2.92, 2.02, 5.4, this.M.red, 0, 1.62, 0, 0.42, false, 2));
+    rig.add(this._rbox(2.55, 0.92, 2.05, this.M.glass, 0, 2.22, -1.75, 0.28, false, 1));
+    const strobeL = this._sphere(0.3, this.M.redHi, 12, 8); strobeL.position.set(-1.0, 2.86, -0.4);
+    const strobeR = this._sphere(0.3, this.M.redHi, 12, 8); strobeR.position.set(1.0, 2.86, -0.4);
     rig.add(strobeL, strobeR);
     const glow = new THREE.PointLight(0xff3b30, 48, 36, 1.4);
     glow.position.set(0, 2.6, 0);
@@ -1867,11 +2831,13 @@ class TralychShooterGame {
     this.scene.add(rig);
     this.escortActiveVehicle = { mesh: rig, z: 24 };
 
-    // Crimson corridor blast beam
+    // Smooth rounded crimson corridor blast beam
     const beamMesh = new THREE.Mesh(
-      new THREE.BoxGeometry(22, 0.55, 92),
-      new THREE.MeshBasicMaterial({ color: 0xff3b30, transparent: true, opacity: 0.72 })
+      new THREE.CapsuleGeometry(0.45, 20, 10, 24),
+      new THREE.MeshBasicMaterial({ color: 0xff3b30, transparent: true, opacity: 0.68 })
     );
+    beamMesh.rotation.x = Math.PI / 2;
+    beamMesh.scale.set(22, 4.2, 1);
     beamMesh.position.set(0, 0.9, -18);
     this.scene.add(beamMesh);
     this.escortBeams.push({ mesh: beamMesh, life: 0.75, maxLife: 0.75 });
@@ -1927,17 +2893,19 @@ class TralychShooterGame {
     const grp = new THREE.Group();
     const color = kind === 'overdrive' ? 0xe53935 : (kind === 'repair' ? 0xf15a0a : 0x2ecc71);
     const mat = kind === 'overdrive' ? this.M.redHi : (kind === 'repair' ? this.M.amberGlow : this.M.greenGlow);
-    const cube = new THREE.Mesh(new THREE.BoxGeometry(1.15, 1.15, 1.15), mat);
+    // Smooth beveled glowing capsule core + glowing spherical halo + concentric floor rings (C2)
+    const core = this._rbox(0.98, 0.98, 0.98, mat, 0, 0, 0, 0.24, false, 1);
+    const halo = this._sphere(0.72, new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.24, depthWrite: false }), 10, 8);
     const ring = new THREE.Mesh(
-      new THREE.RingGeometry(0.95, 1.25, 18),
-      new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.78, side: THREE.DoubleSide })
+      this._getCachedGeo('pickup_ring', () => new THREE.RingGeometry(0.92, 1.24, 18)),
+      new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.82, side: THREE.DoubleSide })
     );
     ring.rotation.x = -Math.PI / 2;
     ring.position.y = -0.85;
-    grp.add(cube, ring);
+    grp.add(core, halo, ring);
     grp.position.set(clamp(x, -10.5, 10.5), 1.15, clamp(z, -18, 15));
     this.scene.add(grp);
-    this.pickups.push({ kind, mesh: grp, cube, x: grp.position.x, y: 1.15, z: grp.position.z, life: 24 });
+    this.pickups.push({ kind, mesh: grp, cube: core, x: grp.position.x, y: 1.15, z: grp.position.z, life: 24 });
   }
 
   _collectPickup(pk) {
@@ -1999,7 +2967,53 @@ class TralychShooterGame {
     setTxt('lbl-go-title', t(victory ? 'gameOverWin' : 'gameOverLose'));
     setTxt('lbl-go-reason', t(reason === 'cargo' ? 'gameOverCargoLost' : (reason === 'player' ? 'gameOverPlayerLost' : 'gameOverWin')));
     setTxt('lbl-go-rank', t(rankKey));
+    setTxt('lbl-go-mode', this.activeVersion === '2d' ? t('modeBadge2d') : t('modeBadge3d'));
+    const modeRow = document.getElementById('go-mode-row');
+    if (modeRow) modeRow.classList.toggle('retro', this.activeVersion === '2d');
     setTxt('btn-go-lb', t('goLbBtn'));
+  }
+
+  _endGameFromRetro(outcome) {
+    this.state = 'gameover';
+    this.mouseDown = false;
+    this.touchFire = false;
+    this.retro2d._emitHud();
+    this.score = Math.max(0, safeInt(outcome?.score, 0));
+    this.wave = Math.max(1, safeInt(outcome?.wave, 1));
+    this.kills = Math.max(0, safeInt(outcome?.kills, 0));
+    this.lastEndOutcome = {
+      victory: Boolean(outcome?.victory),
+      reason: outcome?.reason || 'player',
+      rankKey: outcome?.rankKey || 'rankC',
+      cargoPct: Math.max(0, Math.min(100, safeInt(outcome?.cargoPct, 0)))
+    };
+    document.getElementById('crosshair')?.classList.add('hidden');
+    document.getElementById('touch-controls')?.classList.remove('active');
+    document.getElementById('wave-banner')?.classList.remove('show');
+    document.getElementById('damage-flash').style.opacity = '0';
+
+    const setTxt = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+    this._renderGameOverLabels();
+    setTxt('go-score', this.score.toLocaleString());
+    setTxt('go-wave', String(this.wave));
+    setTxt('go-kills', String(this.kills));
+    setTxt('go-cargo', `${this.lastEndOutcome.cargoPct}%`);
+    const subBtn = document.getElementById('btn-submit-score');
+    if (subBtn) {
+      subBtn.disabled = false;
+      subBtn.textContent = t('submitScore');
+    }
+    this._updateCallsignInputs();
+    document.getElementById('gameover-overlay')?.classList.remove('hidden');
+  }
+
+  _flashHitMarker(crit = false) {
+    this.hitMarkerTimer = 0.14;
+    const hm = document.getElementById('hit-marker');
+    if (hm) {
+      hm.classList.add('show');
+      hm.classList.toggle('crit', crit);
+    }
   }
 
   _endGame(victory, reason) {
@@ -2044,31 +3058,41 @@ class TralychShooterGame {
     this.particles.push({ mesh: line, life: 0.08, maxLife: 0.08, vel: null });
   }
 
-  _spawnSparks(pos, color, count = 12) {
-    const geo = new THREE.BoxGeometry(0.18, 0.18, 0.18);
-    const mat = new THREE.MeshBasicMaterial({ color });
-    for (let i = 0; i < count; i++) {
+  _spawnSparks(pos, color, count = 10) {
+    const geo = this._getCachedGeo('spark_sphere', () => new THREE.SphereGeometry(0.075, 6, 4));
+    const safeCount = Math.min(count, 10);
+    for (let i = 0; i < safeCount; i++) {
+      if (this.particles.length >= 55) {
+        const oldest = this.particles.shift();
+        if (oldest && oldest.mesh) this.scene.remove(oldest.mesh);
+      }
+      const mat = new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.92, depthWrite: false });
       const m = new THREE.Mesh(geo, mat);
       m.position.copy(pos);
       this.scene.add(m);
       this.particles.push({
         mesh: m,
-        life: rand(0.25, 0.6),
-        maxLife: 0.6,
-        vel: new THREE.Vector3(rand(-7, 7), rand(2, 9), rand(-7, 7))
+        life: rand(0.22, 0.48),
+        maxLife: 0.48,
+        vel: new THREE.Vector3(rand(-6, 6), rand(2, 8), rand(-6, 6))
       });
     }
   }
 
   _spawnShockwave(pos, color, maxScale = 3.0) {
+    if (this.particles.length >= 55) {
+      const oldest = this.particles.shift();
+      if (oldest && oldest.mesh) this.scene.remove(oldest.mesh);
+    }
+    const geo = this._getCachedGeo('shock_ring', () => new THREE.RingGeometry(0.4, 0.72, 16));
     const ring = new THREE.Mesh(
-      new THREE.RingGeometry(0.4, 0.72, 20),
-      new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.85, side: THREE.DoubleSide })
+      geo,
+      new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.82, side: THREE.DoubleSide, depthWrite: false })
     );
     ring.position.copy(pos);
     ring.rotation.x = -Math.PI / 2;
     this.scene.add(ring);
-    this.particles.push({ mesh: ring, life: 0.34, maxLife: 0.34, shockwave: maxScale });
+    this.particles.push({ mesh: ring, life: 0.3, maxLife: 0.3, shockwave: maxScale });
   }
 
   _spawnFloatingPopup(worldPos, text, cls = '') {
@@ -2114,18 +3138,37 @@ class TralychShooterGame {
     const dt = Math.min(0.05, (now - this._lastTime) / 1000);
     this._lastTime = now;
 
-    if (!this.webglReady) return;
-
     const tSec = now * 0.001;
+
+    if (this.activeVersion === '2d') {
+      if (this.state === 'playing') {
+        this.totalRunSeconds += dt;
+        this.retro2d.update(dt, tSec);
+        if (this.bannerTimer > 0) {
+          this.bannerTimer -= dt;
+          if (this.bannerTimer <= 0) document.getElementById('wave-banner')?.classList.remove('show');
+        }
+        if (this.hitMarkerTimer > 0) {
+          this.hitMarkerTimer -= dt;
+          if (this.hitMarkerTimer <= 0) document.getElementById('hit-marker')?.classList.remove('show', 'crit');
+        }
+        this._drawRadar();
+      } else if (this.state === 'menu') {
+        this.retro2d.drawMenuPreview(tSec);
+      }
+      return;
+    }
+
+    if (!this.webglReady) return;
 
     // Always animate atmospheric world elements
     this._updateWorldAmbient(dt, tSec);
 
     if (this.state === 'menu') {
-      // Attract-mode camera smoothly showcasing the red Тралыч lowboy + 120t yellow excavator in 3/4 view!
-      const ang = 0.55 + Math.sin(tSec * 0.22) * 0.35;
-      this.camera.position.set(-4.6 + Math.sin(ang) * 11.2, 4.3 + Math.sin(tSec * 0.7) * 0.25, CONFIG.truckZ + 4.8 + Math.cos(ang) * 9.2);
-      this.camera.lookAt(-3.8, 2.3, CONFIG.truckZ + 1.4);
+      // Attract-mode camera smoothly showcasing the smooth red Тралыч lowboy + yellow 120t excavator in a clear 3/4 hero view!
+      const ang = 0.72 + Math.sin(tSec * 0.22) * 0.30;
+      this.camera.position.set(1.6 + Math.sin(ang) * 8.2, 3.4 + Math.sin(tSec * 0.7) * 0.2, CONFIG.truckZ + 5.6 + Math.cos(ang) * 8.6);
+      this.camera.lookAt(-4.2, 2.1, CONFIG.truckZ + 1.4);
     } else if (this.state === 'playing') {
       this._updateGameplay(dt, tSec);
     }
@@ -2143,6 +3186,15 @@ class TralychShooterGame {
     for (const item of this.scrollingProps) {
       item.obj.position.z += item.speed * dt * scrollSpeed;
       if (item.obj.position.z > 28) item.obj.position.z -= 104;
+    }
+    if (this._instScrollGroups) {
+      for (const g of this._instScrollGroups) {
+        for (const it of g.items) {
+          it.z += g.speed * dt * scrollSpeed;
+          if (it.z > g.wrapMax) it.z -= g.wrapSpan;
+        }
+        g.sync(g.items);
+      }
     }
     // Spin heavy-haul truck wheels & pulse amber beacons + cargo ring
     for (const w of this.truckWheels) w.rotation.x -= dt * 7.5 * scrollSpeed;
@@ -2205,21 +3257,53 @@ class TralychShooterGame {
       this.player.bobPhase = lerp(this.player.bobPhase, 0, dt * 6);
     }
 
-    // 2. Camera transform + subtle headbob + recoil + screen shake
-    const bobY = Math.abs(Math.sin(this.player.bobPhase)) * 0.06;
+    // 2. C1 FIX: Keyboard upward/downward aim + edge-free vertical pitch when pointer isn't locked
+    if (this.keys.has('KeyI') || this.keys.has('PageUp')) {
+      this.player.pitch = clamp(this.player.pitch + 1.65 * dt, CONFIG.maxPitchDown, CONFIG.maxPitchUp);
+    }
+    if (this.keys.has('KeyK') || this.keys.has('PageDown')) {
+      this.player.pitch = clamp(this.player.pitch - 1.65 * dt, CONFIG.maxPitchDown, CONFIG.maxPitchUp);
+    }
+    if (!this.pointerLocked && !this._isTouchDevice()) {
+      // Edge-free vertical look on desktop without pointer lock (hover near top/bottom screen edges pitches up/down smoothly!)
+      if (this.mouseClient.y >= 0 && this.mouseClient.y < window.innerHeight * 0.16) {
+        this.player.pitch = clamp(this.player.pitch + 1.5 * dt, CONFIG.maxPitchDown, CONFIG.maxPitchUp);
+      } else if (this.mouseClient.y > window.innerHeight * 0.84 && this.mouseClient.y <= window.innerHeight) {
+        this.player.pitch = clamp(this.player.pitch - 1.5 * dt, CONFIG.maxPitchDown, CONFIG.maxPitchUp);
+      }
+    }
+
+    // Camera transform + subtle headbob + recoil + screen shake
+    const bobY = Math.abs(Math.sin(this.player.bobPhase)) * 0.05;
     const shx = (Math.random() - 0.5) * this.shakeAmount;
     const shy = (Math.random() - 0.5) * this.shakeAmount;
     this.camera.position.set(this.player.x + shx, this.player.y + bobY + shy, this.player.z);
     this.camera.rotation.order = 'YXZ';
     this.camera.rotation.y = this.player.yaw;
-    this.camera.rotation.x = this.player.pitch + this.recoil * 0.25;
+    this.camera.rotation.x = clamp(this.player.pitch + this.recoil * 0.22, CONFIG.maxPitchDown, CONFIG.maxPitchUp);
 
-    // 3. Weapon sway, recoil, reload, firing
+    // 3. Weapon sway, recoil, reload, C1 portrait framing (100% uncropped on iPhone 390x844!) + upward-pitch tuck so weapon NEVER crops off screen or blocks close overhead targets!
     this.recoil = Math.max(0, this.recoil - dt * 0.9);
-    const bobX = Math.cos(this.player.bobPhase * 0.5) * 0.015;
+    const bobX = Math.cos(this.player.bobPhase * 0.5) * 0.014;
     const reloadTilt = this.reloading ? -0.35 * Math.sin((this.reloadTimer / CONFIG.weapons[this.weaponId].reload) * Math.PI) : 0;
-    this.weaponRig.position.set(0.36 + bobX, -0.28 + bobY * 0.6 + reloadTilt * 0.25, -0.58 + this.recoil * 0.65);
-    this.weaponRig.rotation.set(this.recoil * 0.7, reloadTilt * 0.4, reloadTilt * 0.3);
+    const isPortrait = this.camera.aspect < 0.85;
+    const isNarrowPortrait = this.camera.aspect < 0.62;
+    if (isNarrowPortrait) {
+      this.weaponRig.scale.setScalar(0.68);
+    } else if (isPortrait) {
+      this.weaponRig.scale.setScalar(0.84);
+    } else {
+      this.weaponRig.scale.setScalar(1.0);
+    }
+    const baseWpnX = isNarrowPortrait ? 0.20 : (isPortrait ? 0.26 : 0.34);
+    const baseWpnY = isNarrowPortrait ? -0.30 : (isPortrait ? -0.31 : -0.30);
+    const baseWpnZ = isNarrowPortrait ? -0.78 : (isPortrait ? -0.74 : -0.58);
+    // Smooth upward-pitch tuck so the viewmodel never blocks the crosshair or crops off-screen when aiming up at close overhead attackers!
+    const upPitchFactor = clamp((this.player.pitch - 0.18) / 0.65, 0, 1);
+    const tuckY = -upPitchFactor * (isNarrowPortrait ? 0.26 : (isPortrait ? 0.22 : 0.16));
+    const tuckX = -upPitchFactor * (isNarrowPortrait ? 0.02 : (isPortrait ? 0.05 : 0.02));
+    this.weaponRig.position.set(baseWpnX + bobX + tuckX, baseWpnY + tuckY + bobY * 0.5 + reloadTilt * 0.25, baseWpnZ + this.recoil * 0.6);
+    this.weaponRig.rotation.set(this.recoil * 0.55 + upPitchFactor * 0.24, reloadTilt * 0.4, reloadTilt * 0.3);
 
     if (this.muzzleFlashTimer > 0) {
       this.muzzleFlashTimer -= dt;
@@ -2275,8 +3359,24 @@ class TralychShooterGame {
       if (this.hitMarkerTimer <= 0) document.getElementById('hit-marker')?.classList.remove('show', 'crit');
     }
 
-    // 5. Wave spawning & progression
-    if (this.victoryTimer > 0) {
+    // 5. Wave spawning & progression (3D & 2D Retro)
+    if (this.activeVersion === '2d') {
+      if (this.victoryTimer > 0) {
+        this.victoryTimer -= dt;
+        if (this.victoryTimer <= 0) {
+          this._endGameFromRetro({
+            victory: true,
+            reason: 'win',
+            rankKey: this.score >= 4200 ? 'rankS' : 'rankA',
+            score: this.score,
+            wave: this.wave,
+            kills: this.kills,
+            cargoPct: Math.round((this.retro2d.cargo.hp / this.retro2d.cargo.maxHp) * 100)
+          });
+          return;
+        }
+      }
+    } else if (this.victoryTimer > 0) {
       this.victoryTimer -= dt;
       if (this.victoryTimer <= 0) {
         this._endGame(true, 'win');
@@ -2352,21 +3452,33 @@ class TralychShooterGame {
       e.phase += dt * 3;
 
       const targetX = e.attackTarget === 'cargo' ? CONFIG.truckX : this.player.x;
-      const desiredZ = e.attackTarget === 'cargo'
+      // C1 FIX: Keep clean close-range horizontal standoff so close attackers stay clearly visible & aimable instead of clipping into camera!
+      const minPlayerStandoff = e.attackTarget === 'player' ? (e.type === 'drone' ? 3.4 : (e.type === 'heavy' ? 4.4 : 3.3)) : 0;
+      const rawDesiredZ = e.attackTarget === 'cargo'
         ? (CONFIG.truckZ - (e.type === 'buggy' ? 3.4 : 6.8) + (e.zOffset || 0) * 0.45)
-        : clamp(this.player.z - (e.type === 'buggy' ? 3.2 : 6.5) + (e.zOffset || 0) * 0.45, CONFIG.zMin + 1.5, CONFIG.zMax - 2.2);
+        : clamp(this.player.z - (e.type === 'buggy' ? 3.4 : (e.type === 'drone' ? 3.0 : 6.5)) + (e.zOffset || 0) * 0.45, CONFIG.zMin + 1.5, CONFIG.zMax - 2.2);
+      const desiredZ = e.attackTarget === 'player' ? Math.min(rawDesiredZ, this.player.z - minPlayerStandoff) : rawDesiredZ;
 
-      // Advance along highway corridor into engagement range (and close in if player moved behind enemy)
+      // Advance along highway corridor into engagement range (and close in if player moved behind enemy, respecting standoff!)
       if (e.z < desiredZ - 0.5) {
-        e.z = Math.min(desiredZ, e.z + e.speed * dt);
+        const nextZ = Math.min(desiredZ, e.z + e.speed * dt);
+        if (e.attackTarget !== 'player' || Math.hypot(e.x - this.player.x, nextZ - this.player.z) >= minPlayerStandoff) {
+          e.z = nextZ;
+        }
       } else if (e.z > desiredZ + 3.0) {
-        e.z = Math.max(desiredZ, e.z - e.speed * 0.55 * dt);
+        const nextZ = Math.max(desiredZ, e.z - e.speed * 0.55 * dt);
+        if (e.attackTarget !== 'player' || Math.hypot(e.x - this.player.x, nextZ - this.player.z) >= minPlayerStandoff) {
+          e.z = nextZ;
+        }
       }
 
-      // Lateral steering & strafing toward actual target (truck at x=-4.6 or player)
+      // Lateral steering & strafing toward actual target (truck at x=-4.6 or player, never clipping through camera!)
       if (e.type === 'drone') {
         const strafeCenter = clamp(targetX, -9.5, 9.5);
-        e.x = clamp(lerp(e.x, strafeCenter + Math.sin(e.phase * 0.85) * 3.0, Math.min(1, dt * 1.6)), -10.8, 10.8);
+        const nextX = clamp(lerp(e.x, strafeCenter + Math.sin(e.phase * 0.85) * 3.0, Math.min(1, dt * 1.6)), -10.8, 10.8);
+        if (e.attackTarget !== 'player' || Math.hypot(nextX - this.player.x, e.z - this.player.z) >= 2.0) {
+          e.x = nextX;
+        }
         e.y = e.baseY + Math.sin(tSec * 4.2 + e.phase) * 0.45;
         if (e.mesh.userData.rotors) {
           for (const r of e.mesh.userData.rotors) r.rotation.y += dt * 22;
@@ -2376,7 +3488,6 @@ class TralychShooterGame {
         if (e.attackTarget === 'cargo') {
           steerX = clamp(CONFIG.truckX + (e.laneOffset || 0) * 0.72, -8.8, -1.6);
         } else {
-          // Flank around the 120t truck if the player is behind the rig
           const blockedByTruck = (e.x > CONFIG.cargoBox.minX && e.x < CONFIG.cargoBox.maxX) ||
             (Math.abs(this.player.x - CONFIG.truckX) < 3.4 && e.z < CONFIG.cargoBox.maxZ && this.player.z > CONFIG.cargoBox.minZ);
           if (blockedByTruck && this.player.x < -1.2 && e.z < CONFIG.cargoBox.maxZ + 1.0) {
@@ -2386,7 +3497,10 @@ class TralychShooterGame {
             steerX = clamp(this.player.x + (e.laneOffset || 0) * 0.68, -10.2, 10.2);
           }
         }
-        e.x = lerp(e.x, steerX, Math.min(1, dt * (e.type === 'buggy' ? 1.7 : 1.2)));
+        const nextX = lerp(e.x, steerX, Math.min(1, dt * (e.type === 'buggy' ? 1.7 : 1.2)));
+        if (e.attackTarget !== 'player' || Math.hypot(nextX - this.player.x, e.z - this.player.z) >= minPlayerStandoff) {
+          e.x = nextX;
+        }
       }
 
       e.mesh.position.set(e.x, e.y, e.z);
@@ -2449,7 +3563,8 @@ class TralychShooterGame {
     dir.normalize();
     const speed = e.type === 'heavy' ? 23 : (e.type === 'drone' ? 27 : 26);
     const color = e.type === 'heavy' ? 0xf15a0a : 0xff2a2a;
-    const mesh = new THREE.Mesh(new THREE.SphereGeometry(e.type === 'heavy' ? 0.45 : 0.28, 8, 8), this.M.enemyCore);
+    const pGeo = this._getCachedGeo(e.type === 'heavy' ? 'proj_heavy' : 'proj_norm', () => new THREE.SphereGeometry(e.type === 'heavy' ? 0.45 : 0.28, 10, 8));
+    const mesh = new THREE.Mesh(pGeo, this.M.enemyCore);
     mesh.position.copy(origin);
     this.scene.add(mesh);
     this.projectiles.push({
@@ -2637,12 +3752,64 @@ class TralychShooterGame {
     ctx.fillStyle = '#101216';
     ctx.fillRect(0, 0, w, h);
     // Grid lines
-    ctx.strokeStyle = 'rgba(48,51,58,0.7)';
+    ctx.strokeStyle = 'rgba(90,96,108,0.8)';
     ctx.strokeRect(4, 4, w - 8, h - 8);
     ctx.beginPath();
     ctx.moveTo(w / 2, 4); ctx.lineTo(w / 2, h - 4);
     ctx.moveTo(4, h / 2); ctx.lineTo(w - 4, h / 2);
     ctx.stroke();
+
+    if (this.activeVersion === '2d' && this.retro2d) {
+      const r = this.retro2d;
+      const rw = Math.max(1, r.W || 560);
+      const rh = Math.max(1, r.H || 340);
+      const rx = (x) => clamp((x / rw) * (w - 10) + 5, 5, w - 5);
+      const ry = (y) => clamp((y / rh) * (h - 10) + 5, 5, h - 5);
+
+      // Highway strip behind convoy lane
+      if (r.truck) {
+        ctx.fillStyle = 'rgba(33, 36, 41, 0.9)';
+        ctx.fillRect(clamp(rx(r.truck.x) - 6, 5, w - 16), 5, 12, h - 10);
+        // 120t Тралыч Rig (amber-crimson block + yellow cargo marker)
+        const tx = rx(r.truck.x + (r.truck.w || 38) * 0.5);
+        const ty = ry(r.truck.y + (r.truck.h || 82) * 0.5);
+        ctx.fillStyle = '#e53935';
+        ctx.fillRect(clamp(tx - 4, 5, w - 13), clamp(ty - 7, 5, h - 19), 8, 14);
+        ctx.fillStyle = '#f5b041';
+        ctx.fillRect(clamp(tx - 2, 5, w - 9), clamp(ty - 4, 5, h - 13), 4, 7);
+      }
+
+      // Retro pickups
+      for (const pk of (r.pickups || [])) {
+        ctx.fillStyle = pk.kind === 'overdrive' ? '#ff5744' : (pk.kind === 'repair' ? '#f5b041' : '#2ecc71');
+        ctx.fillRect(clamp(rx(pk.x) - 2, 4, w - 8), clamp(ry(pk.y) - 2, 4, h - 8), 4, 4);
+      }
+
+      // Retro enemies (crimson / amber dots)
+      for (const e of (r.enemies || [])) {
+        ctx.fillStyle = e.type === 'heavy' ? '#ff3b30' : (e.type === 'drone' ? '#ff8a3d' : '#ff5744');
+        const sz = e.type === 'heavy' ? 5 : 3.5;
+        ctx.fillRect(clamp(rx(e.x) - sz * 0.5, 4, w - 8), clamp(ry(e.y) - sz * 0.5, 4, h - 8), sz, sz);
+      }
+
+      // Retro player defender + aim heading tick
+      if (r.player) {
+        const px = rx(r.player.x);
+        const py = ry(r.player.y);
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(px, py, 3.6, 0, Math.PI * 2);
+        ctx.fill();
+        const ang = Number.isFinite(r.player.angle) ? r.player.angle : -Math.PI / 2;
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.moveTo(px, py);
+        ctx.lineTo(clamp(px + Math.cos(ang) * 7, 4, w - 4), clamp(py + Math.sin(ang) * 7, 4, h - 4));
+        ctx.stroke();
+      }
+      return;
+    }
 
     const mapX = (x) => clamp((x / 14) * (w * 0.42) + w / 2, 5, w - 5);
     const mapZ = (z) => clamp(((z + 26) / 48) * (h - 10) + 5, 5, h - 5);
@@ -2682,9 +3849,18 @@ class TralychShooterGame {
 
   _updateHud() {
     const set = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
-    const pctCargo = clamp((this.cargo.hp / this.cargo.maxHp) * 100, 0, 100);
-    const pctHp = clamp((this.player.hp / this.player.maxHp) * 100, 0, 100);
-    const pctArmor = clamp((this.player.armor / this.player.maxArmor) * 100, 0, 100);
+    const cargoMax = Math.max(1, safeNum(this.cargo.maxHp, 100));
+    const playerMax = Math.max(1, safeNum(this.player.maxHp, 100));
+    const armorMax = Math.max(1, safeNum(this.player.maxArmor, 100));
+    const cargoHp = clamp(safeNum(this.cargo.hp, 100), 0, cargoMax);
+    const playerHp = clamp(safeNum(this.player.hp, 100), 0, playerMax);
+    const armor = clamp(safeNum(this.player.armor, 50), 0, armorMax);
+    const wave = safeInt(this.wave, 1);
+    const score = Math.max(0, safeInt(this.score, 0));
+    const kills = Math.max(0, safeInt(this.kills, 0));
+    const pctCargo = clamp((cargoHp / cargoMax) * 100, 0, 100);
+    const pctHp = clamp((playerHp / playerMax) * 100, 0, 100);
+    const pctArmor = clamp((armor / armorMax) * 100, 0, 100);
 
     set('hud-cargo-val', `${Math.round(pctCargo)}%`);
     const cargoBar = document.getElementById('hud-cargo-bar');
@@ -2692,13 +3868,13 @@ class TralychShooterGame {
       cargoBar.style.width = `${pctCargo}%`;
       cargoBar.classList.toggle('warn', pctCargo <= 35);
     }
-    set('hud-wave-label', `${t('hudWave')} ${this.wave}`);
-    set('hud-sector-label', t(this._sectorNameKey(this.wave)));
-    set('hud-wave-num', String(this.wave));
-    set('hud-score-num', this.score.toLocaleString());
-    set('hud-kills-num', String(this.kills));
-    set('hud-hp-val', String(Math.ceil(this.player.hp)));
-    set('hud-armor-val', String(Math.ceil(this.player.armor)));
+    set('hud-wave-label', `${t('hudWave')} ${wave}`);
+    set('hud-sector-label', t(this._sectorNameKey(wave)));
+    set('hud-wave-num', String(wave));
+    set('hud-score-num', score.toLocaleString());
+    set('hud-kills-num', String(kills));
+    set('hud-hp-val', String(Number.isFinite(playerHp) ? Math.ceil(playerHp) : 100));
+    set('hud-armor-val', String(Number.isFinite(armor) ? Math.ceil(armor) : 50));
 
     const hpBar = document.getElementById('hud-hp-bar');
     if (hpBar) hpBar.style.width = `${pctHp}%`;
@@ -2710,44 +3886,151 @@ class TralychShooterGame {
 
   _updateEscortHud() {
     const ready = this.escortTimer <= 0;
+    const cd = Math.max(1, safeNum(CONFIG.escortCooldown, 14));
+    const tmr = Math.max(0, safeNum(this.escortTimer, 0));
     const box = document.getElementById('hud-escort-box');
     if (box) box.classList.toggle('ready', ready);
     const bar = document.getElementById('hud-escort-bar');
-    if (bar) bar.style.width = `${(1 - this.escortTimer / CONFIG.escortCooldown) * 100}%`;
+    if (bar) bar.style.width = `${clamp((1 - tmr / cd) * 100, 0, 100)}%`;
     const st = document.getElementById('hud-escort-status');
     if (st) {
-      st.textContent = ready ? t('hudEscortReady') : `${t('hudEscortCooldown')} ${Math.ceil(this.escortTimer)}s`;
+      st.textContent = ready ? t('hudEscortReady') : `${t('hudEscortCooldown')} ${Math.ceil(tmr)}s`;
     }
   }
 
   _updateWeaponHud() {
-    const w = CONFIG.weapons[this.weaponId];
+    const wid = this.weaponId === 2 ? 2 : 1;
+    this.weaponId = wid;
+    const w = CONFIG.weapons[wid] || CONFIG.weapons[1];
     const cur = document.getElementById('hud-ammo-cur');
     const max = document.getElementById('hud-ammo-max');
     const nm = document.getElementById('hud-weapon-name');
-    if (cur) cur.textContent = this.reloading ? t('hudReloading') : String(this.ammo[this.weaponId]);
-    if (max) max.textContent = ` / ${w.mag}`;
+    const ammoCur = safeInt(this.ammo?.[wid], safeInt(w?.mag, 30));
+    const ammoMax = safeInt(w?.mag, 30);
+    if (cur) cur.textContent = this.reloading ? t('hudReloading') : String(Math.max(0, ammoCur));
+    if (max) max.textContent = ` / ${Math.max(1, ammoMax)}`;
+    if (nm) nm.textContent = t(wid === 1 ? 'hudWeapon1' : 'hudWeapon2');
+    document.getElementById('wpn-btn-1')?.classList.toggle('active', wid === 1);
+    document.getElementById('wpn-btn-2')?.classList.toggle('active', wid === 2);
+  }
+
+  _updateHudFromRetro(s) {
+    const set = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+    const snap = s && typeof s === 'object' ? s : {};
+    // Never let a bad retro snapshot leak NaN / undefined into the HUD!
+    this.score = Math.max(0, safeInt(snap.score, 0));
+    this.kills = Math.max(0, safeInt(snap.kills, 0));
+    this.wave = Math.max(1, safeInt(snap.wave, 1));
+    this.weaponId = snap.weaponId === 2 ? 2 : 1;
+    this.reloading = Boolean(snap.reloading);
+    this.escortTimer = Math.max(0, safeNum(snap.escortTimer, 0));
+    this.overdriveTimer = Math.max(0, safeNum(snap.overdriveTimer, 0));
+
+    const fallbackMag = this.weaponId === 2 ? 8 : 30;
+    const ammoBase = safeInt(this.retro2d?.ammo?.[this.weaponId], fallbackMag);
+    const ammoCur = Math.max(0, safeInt(snap.ammoCur, ammoBase));
+    const ammoMax = Math.max(1, safeInt(snap.ammoMax, fallbackMag));
+    this.ammo = { ...(this.ammo || {}), [this.weaponId]: ammoCur };
+
+    const cargoMax = Math.max(1, safeNum(snap.cargoMaxHp, 100));
+    const cargoHp = clamp(safeNum(snap.cargoHp, 100), 0, cargoMax);
+    const playerMax = Math.max(1, safeNum(snap.playerMaxHp, 100));
+    const playerHp = clamp(safeNum(snap.playerHp, 100), 0, playerMax);
+    const armorMax = Math.max(1, safeNum(snap.armorMax, 100));
+    const armorVal = clamp(safeNum(snap.armor, 50), 0, armorMax);
+    const pctCargo = clamp((cargoHp / cargoMax) * 100, 0, 100);
+    const pctHp = clamp((playerHp / playerMax) * 100, 0, 100);
+    const pctArmor = clamp((armorVal / Math.max(1, armorMax)) * 100, 0, 100);
+    this.player.hp = playerHp;
+    this.player.armor = armorVal;
+    this.cargo.hp = cargoHp;
+
+    set('hud-cargo-val', `${Math.round(pctCargo)}%`);
+    const cargoBar = document.getElementById('hud-cargo-bar');
+    if (cargoBar) {
+      cargoBar.style.width = `${pctCargo}%`;
+      cargoBar.classList.toggle('warn', pctCargo <= 35);
+    }
+    set('hud-wave-label', `${t('hudWave')} ${this.wave}`);
+    set('hud-sector-label', t(snap.sectorKey || this._sectorNameKey(this.wave)));
+    set('hud-wave-num', String(this.wave));
+    set('hud-score-num', this.score.toLocaleString());
+    set('hud-kills-num', String(this.kills));
+    set('hud-hp-val', String(Math.ceil(playerHp)));
+    set('hud-armor-val', String(Math.ceil(armorVal)));
+    const hpBar = document.getElementById('hud-hp-bar');
+    if (hpBar) hpBar.style.width = `${pctHp}%`;
+    const armorBar = document.getElementById('hud-armor-bar');
+    if (armorBar) armorBar.style.width = `${pctArmor}%`;
+
+    const escCd = Math.max(1, safeNum(snap.escortCooldown, 18));
+    const ready = this.escortTimer <= 0;
+    const box = document.getElementById('hud-escort-box');
+    if (box) box.classList.toggle('ready', ready);
+    const escBar = document.getElementById('hud-escort-bar');
+    if (escBar) escBar.style.width = `${clamp((1 - this.escortTimer / escCd) * 100, 0, 100)}%`;
+    set('hud-escort-status', ready ? t('hudEscortReady') : `${t('hudEscortCooldown')} ${Math.ceil(this.escortTimer)}s`);
+
+    const cur = document.getElementById('hud-ammo-cur');
+    const max = document.getElementById('hud-ammo-max');
+    const nm = document.getElementById('hud-weapon-name');
+    if (cur) cur.textContent = this.reloading ? t('hudReloading') : String(ammoCur);
+    if (max) max.textContent = ` / ${ammoMax}`;
     if (nm) nm.textContent = t(this.weaponId === 1 ? 'hudWeapon1' : 'hudWeapon2');
     document.getElementById('wpn-btn-1')?.classList.toggle('active', this.weaponId === 1);
     document.getElementById('wpn-btn-2')?.classList.toggle('active', this.weaponId === 2);
+    const escTouch = document.getElementById('touch-btn-escort');
+    if (escTouch) escTouch.classList.toggle('cooldown', !ready);
+
+    // Keep the overdrive pill consistent with the retro snapshot
+    const od = document.getElementById('hud-overdrive-pill');
+    if (od) {
+      if (this.overdriveTimer > 0) {
+        od.classList.add('active');
+        od.textContent = `${t('hudOverdriveActive')} · ${Math.ceil(this.overdriveTimer)}s`;
+      } else {
+        od.classList.remove('active');
+      }
+    }
+  }
+
+  _updateModeBadges() {
+    const badge = document.getElementById('hud-mode-badge');
+    const crtBtn = document.getElementById('hud-btn-crt');
+    if (badge) {
+      badge.classList.toggle('retro', this.activeVersion === '2d');
+      badge.textContent = this.activeVersion === '2d' ? t('modeBadge2d') : t('modeBadge3d');
+    }
+    if (crtBtn) {
+      crtBtn.textContent = this.retro2d.crtEnabled ? t('crtOn') : t('crtOff');
+      crtBtn.setAttribute('aria-pressed', String(this.retro2d.crtEnabled));
+    }
+    this._syncCrtVisibility();
   }
 
   _onResize() {
-    if (!this.renderer || !this.camera) return;
     const w = window.innerWidth;
     const h = window.innerHeight;
-    this.camera.aspect = w / h;
-    this.camera.fov = this.camera.aspect < 0.8 ? 82 : 66;
-    this.camera.updateProjectionMatrix();
-    this.renderer.setSize(w, h, false);
+    if (this.renderer && this.camera) {
+      this.camera.aspect = w / h;
+      this.camera.fov = this.camera.aspect < 0.8 ? 82 : 66;
+      this.camera.updateProjectionMatrix();
+      this.renderer.setSize(w, h, false);
+    }
+    if (this.retro2d) {
+      this.retro2d.resize(w, h);
+    }
     if (this.state === 'playing') {
       document.getElementById('touch-controls')?.classList.toggle('active', this._isTouchDevice());
     }
+    this._syncCrtVisibility();
   }
 
   _getDebugState() {
     return {
       state: this.state,
+      selectedVersion: this.selectedVersion,
+      activeVersion: this.activeVersion,
       runMode: this.runMode,
       lang: this.lang,
       webglReady: this.webglReady,
@@ -2758,17 +4041,23 @@ class TralychShooterGame {
       wave: this.wave,
       score: this.score,
       kills: this.kills,
-      cargoHp: Math.round(this.cargo.hp),
-      playerHp: Math.round(this.player.hp),
-      armor: Math.round(this.player.armor),
+      cargoHp: this.activeVersion === '2d' ? Math.round(this.retro2d.cargo.hp) : Math.round(this.cargo.hp),
+      playerHp: this.activeVersion === '2d' ? Math.round(this.retro2d.player.hp) : Math.round(this.player.hp),
+      armor: this.activeVersion === '2d' ? Math.round(this.retro2d.player.armor) : Math.round(this.player.armor),
       weaponId: this.weaponId,
       ammo: { ...this.ammo },
       overdriveTimer: Number(this.overdriveTimer.toFixed(1)),
       escortReady: this.escortTimer <= 0,
       escortTimer: Number(this.escortTimer.toFixed(1)),
-      enemiesCount: this.enemies.length,
-      pickupsCount: this.pickups.length,
-      playerPos: { x: Number(this.player.x.toFixed(2)), y: Number(this.player.y.toFixed(2)), z: Number(this.player.z.toFixed(2)) },
+      enemiesCount: this.activeVersion === '2d' ? this.retro2d.enemies.length : this.enemies.length,
+      pickupsCount: this.activeVersion === '2d' ? this.retro2d.pickups.length : this.pickups.length,
+      playerPos: {
+        x: Number(this.player.x.toFixed(2)),
+        y: Number(this.player.y.toFixed(2)),
+        z: Number(this.player.z.toFixed(2)),
+        yaw: Number(this.player.yaw.toFixed(3)),
+        pitch: Number(this.player.pitch.toFixed(3))
+      },
       drawCalls: this.renderer ? this.renderer.info.render.calls : 0,
       triangles: this.renderer ? this.renderer.info.render.triangles : 0
     };

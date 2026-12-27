@@ -431,6 +431,7 @@ async function handleHttpRequest(req, res) {
       const kills = Math.floor(Number(body.kills ?? 0));
       const cargoPct = Math.floor(Number(body.cargoPct ?? 100));
       const mode = body.mode === 'online' ? 'online' : 'solo';
+      const version = (body.version === '2d' || body.version === 'retro2d') ? '2d' : '3d';
       const lang = body.lang === 'en' ? 'en' : 'ru';
 
       if (!name || !Number.isFinite(score) || score < 0 || score > 9999999) {
@@ -449,6 +450,7 @@ async function handleHttpRequest(req, res) {
         kills: Math.max(0, Math.min(99999, Number.isFinite(kills) ? kills : 0)),
         cargoPct: Math.max(0, Math.min(100, Number.isFinite(cargoPct) ? cargoPct : 0)),
         mode,
+        version,
         lang,
         ts: Date.now()
       };
@@ -546,8 +548,8 @@ async function handleHttpRequest(req, res) {
     }
   }
 
-  // Block direct serving of internal evidence/handoff files if present locally
-  if (/^\/(HANDOFF\.md|claims\.json|verify_report\.json|screenshots\/)/i.test(pathname)) {
+  // Block direct serving of internal evidence/handoff/data files if present locally
+  if (/^\/(HANDOFF\.md|claims\.json|verify_report\.json|leaderboard\.json|screenshots\/|\.git)/i.test(pathname)) {
     res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('Not Found');
     return;
